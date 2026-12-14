@@ -1,0 +1,490 @@
+"""Transcript loader (.json/.vtt/.srt/.txt), chunked Groq Whisper fallback, and Hinglish transliteration."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+import requests
+
+from src.config import Settings
+
+GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+
+
+@dataclass
+class WordTimestamp:
+    word: str
+    start: float
+    end: float
+
+
+@dataclass
+class TranscriptSegment:
+    start: float
+    end: float
+    text: str
+    words: list[WordTimestamp] = field(default_factory=list)
+
+
+@dataclass
+class TranscriptResult:
+    segments: list[TranscriptSegment]
+    has_word_timestamps: bool
+    source: str
+
+
+def _parse_ts(ts_str: str) -> float:
+    ts_str = ts_str.strip().replace(",", ".")
+    parts = ts_str.split(":")
+    if len(parts) == 3:
+        h, m, s = parts
+        return int(h) * 3600 + int(m) * 60 + float(s)
+    if len(parts) == 2:
+        m, s = parts
+        return int(m) * 60 + float(s)
+    return float(parts[0])
+
+
+def _probe_duration(media_path: Path) -> float:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(media_path),
+    ]
+    out = subprocess.check_output(cmd, text=True).strip()
+    return float(out)
+
+
+def _parse_json_transcript(path: Path) -> Optional[TranscriptResult]:
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    segments: list[TranscriptSegment] = []
+    has_words = False
+
+    if isinstance(data, dict) and "segments" in data:
+        for seg in data["segments"]:
+            words = [
+                WordTimestamp(
+                    word=str(w.get("word", w.get("text", ""))).strip(),
+                    start=float(w["start"]),
+                    end=float(w["end"]),
+                )
+                for w in seg.get("words", [])
+                if str(w.get("word", w.get("text", ""))).strip()
+            ]
+            if words:
+                has_words = True
+            text = str(seg.get("text", "")).strip()
+            if text:
+                segments.append(
+                    TranscriptSegment(
+                        start=float(seg["start"]),
+                        end=float(seg["end"]),
+                        text=text,
+                        words=words,
+                    )
+                )
+    elif isinstance(data, dict) and "words" in data:
+        words = [
+            WordTimestamp(
+                word=str(w.get("word", "")).strip(),
+                start=float(w["start"]),
+                end=float(w["end"]),
+            )
+            for w in data["words"]
+            if str(w.get("word", "")).strip()
+        ]
+        if words:
+            has_words = True
+            # Group every ~12 words into a segment for LLM readability
+            for i in range(0, len(words), 12):
+                chunk = words[i : i + 12]
+                segments.append(
+                    TranscriptSegment(
+                        start=chunk[0].start,
+                        end=chunk[-1].end,
+                        text=" ".join(w.word for w in chunk),
+                        words=chunk,
+                    )
+                )
+
+    if not segments:
+        return None
+    return TranscriptResult(segments=segments, has_word_timestamps=has_words, source="uploaded_json")
+
+
+def _parse_srt(path: Path) -> Optional[TranscriptResult]:
+    raw = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+    blocks = re.split(r"\r?\n\r?\n+", raw.strip())
+    segments: list[TranscriptSegment] = []
+    ts_re = re.compile(r"(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})")
+
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        match = None
+        ts_idx = -1
+        for idx, ln in enumerate(lines[:2]):
+            m = ts_re.search(ln)
+            if m:
+                match = m
+                ts_idx = idx
+                break
+        if not match:
+            continue
+        start = _parse_ts(match.group(1))
+        end = _parse_ts(match.group(2))
+        text = re.sub(r"<[^>]+>", "", " ".join(lines[ts_idx + 1 :])).strip()
+        if text:
+            segments.append(TranscriptSegment(start=start, end=end, text=text))
+
+    if not segments:
+        return None
+    return TranscriptResult(segments=segments, has_word_timestamps=False, source="uploaded_srt")
+
+
+def _parse_vtt(path: Path) -> Optional[TranscriptResult]:
+    raw = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+    blocks = re.split(r"\r?\n\r?\n+", raw.strip())
+    ts_re = re.compile(
+        r"((?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3})"
+    )
+    inline_word_re = re.compile(r"<((?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3})><c>(.*?)</c>")
+
+    segments: list[TranscriptSegment] = []
+    has_words = False
+    seen_texts: set[str] = set()
+
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if not lines or lines[0].startswith("WEBVTT") or lines[0].startswith("NOTE"):
+            continue
+        match = None
+        ts_idx = -1
+        for idx, ln in enumerate(lines[:2]):
+            m = ts_re.search(ln)
+            if m:
+                match = m
+                ts_idx = idx
+                break
+        if not match:
+            continue
+        start = _parse_ts(match.group(1))
+        end = _parse_ts(match.group(2))
+        body = " ".join(lines[ts_idx + 1 :])
+
+        words: list[WordTimestamp] = []
+        if "<c>" in body:
+            # Parse YouTube inline word timestamps
+            first_tag_pos = body.find("<")
+            lead_text = re.sub(r"<[^>]+>", "", body[:first_tag_pos]).strip()
+            inline_matches = list(inline_word_re.finditer(body))
+            if lead_text and inline_matches:
+                first_ts = _parse_ts(inline_matches[0].group(1))
+                for tok in lead_text.split():
+                    words.append(WordTimestamp(word=tok, start=start, end=first_ts))
+            for i, wm in enumerate(inline_matches):
+                w_start = _parse_ts(wm.group(1))
+                w_end = _parse_ts(inline_matches[i + 1].group(1)) if i + 1 < len(inline_matches) else end
+                w_txt = wm.group(2).strip()
+                for tok in w_txt.split():
+                    words.append(WordTimestamp(word=tok, start=w_start, end=max(w_end, w_start + 0.05)))
+            if words:
+                has_words = True
+
+        clean_text = re.sub(r"<[^>]+>", "", body).strip()
+        if not clean_text:
+            continue
+        # Deduplicate rolling YouTube auto-captions
+        norm_key = f"{round(start, 1)}:{clean_text}"
+        if norm_key in seen_texts:
+            continue
+        seen_texts.add(norm_key)
+        segments.append(TranscriptSegment(start=start, end=end, text=clean_text, words=words))
+
+    if not segments:
+        return None
+    return TranscriptResult(segments=segments, has_word_timestamps=has_words, source="uploaded_vtt")
+
+
+def _parse_timestamped_txt(path: Path) -> Optional[TranscriptResult]:
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    line_re = re.compile(r"^\[?((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)\]?\s*[-:]?\s*(.+)$")
+    parsed: list[tuple[float, str]] = []
+    for ln in lines:
+        m = line_re.match(ln.strip())
+        if m:
+            parsed.append((_parse_ts(m.group(1)), m.group(2).strip()))
+
+    if len(parsed) < 3:
+        # Plain .txt without timestamps cannot be sliced reliably without Whisper
+        return None
+
+    segments: list[TranscriptSegment] = []
+    for i, (start, txt) in enumerate(parsed):
+        end = parsed[i + 1][0] if i + 1 < len(parsed) else start + 5.0
+        if txt:
+            segments.append(TranscriptSegment(start=start, end=max(end, start + 0.5), text=txt))
+
+    return TranscriptResult(segments=segments, has_word_timestamps=False, source="uploaded_txt")
+
+
+def load_uploaded_transcript(path: Path) -> Optional[TranscriptResult]:
+    ext = path.suffix.lower()
+    if ext == ".json":
+        return _parse_json_transcript(path)
+    if ext == ".vtt":
+        return _parse_vtt(path)
+    if ext == ".srt":
+        return _parse_srt(path)
+    if ext == ".txt":
+        return _parse_timestamped_txt(path)
+    return None
+
+
+def _call_groq_whisper(audio_path: Path, settings: Settings) -> dict:
+    headers = {"Authorization": f"Bearer {settings.groq_api_key}"}
+    with open(audio_path, "rb") as fh:
+        files = {"file": (audio_path.name, fh, "audio/mpeg")}
+        data = [
+            ("model", settings.groq_whisper_model),
+            ("response_format", "verbose_json"),
+            ("timestamp_granularities[]", "word"),
+            ("timestamp_granularities[]", "segment"),
+        ]
+        resp = requests.post(GROQ_TRANSCRIPTION_URL, headers=headers, files=files, data=data, timeout=180)
+    if not resp.ok:
+        raise RuntimeError(f"Groq Whisper failed ({resp.status_code}): {resp.text[:400]}")
+    return resp.json()
+
+
+def transcribe_video_groq(video_path: Path, work_dir: Path, settings: Settings) -> TranscriptResult:
+    """Extract lightweight mono audio chunks (<5 MB each) and transcribe via Groq Whisper."""
+    chunk_dir = work_dir / "audio_chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    chunk_pattern = str(chunk_dir / "chunk_%03d.mp3")
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(video_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "32k",
+        "-f",
+        "segment",
+        "-segment_time",
+        "900",
+        "-reset_timestamps",
+        "1",
+        chunk_pattern,
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    chunks = sorted(chunk_dir.glob("chunk_*.mp3"))
+    if not chunks:
+        raise RuntimeError("No audio chunks extracted from video.")
+
+    all_segments: list[TranscriptSegment] = []
+    has_words = False
+    offset = 0.0
+
+    for chunk in chunks:
+        print(f"[transcriber] Transcribing {chunk.name} (offset={offset:.1f}s)...")
+        data = _call_groq_whisper(chunk, settings)
+        chunk_words = [
+            WordTimestamp(
+                word=str(w["word"]).strip(),
+                start=float(w["start"]) + offset,
+                end=float(w["end"]) + offset,
+            )
+            for w in data.get("words", [])
+            if str(w.get("word", "")).strip()
+        ]
+        if chunk_words:
+            has_words = True
+
+        raw_segs = data.get("segments", [])
+        if raw_segs:
+            for seg in raw_segs:
+                s_start = float(seg["start"]) + offset
+                s_end = float(seg["end"]) + offset
+                seg_words = [w for w in chunk_words if w.start >= s_start - 0.15 and w.end <= s_end + 0.15]
+                txt = str(seg.get("text", "")).strip()
+                if txt:
+                    all_segments.append(
+                        TranscriptSegment(start=s_start, end=s_end, text=txt, words=seg_words)
+                    )
+        elif chunk_words:
+            for i in range(0, len(chunk_words), 10):
+                grp = chunk_words[i : i + 10]
+                all_segments.append(
+                    TranscriptSegment(
+                        start=grp[0].start,
+                        end=grp[-1].end,
+                        text=" ".join(w.word for w in grp),
+                        words=grp,
+                    )
+                )
+
+        offset += _probe_duration(chunk)
+
+    return TranscriptResult(segments=all_segments, has_word_timestamps=has_words, source="groq_whisper")
+
+
+def get_clip_caption_words(
+    clip_video_path: Path,
+    clip_start_sec: float,
+    clip_end_sec: float,
+    full_transcript: TranscriptResult,
+    settings: Settings,
+) -> tuple[list[WordTimestamp], list[TranscriptSegment]]:
+    """
+    Smart hybrid caption timing for a single cut clip:
+    1. If full_transcript already has word timestamps -> slice directly (0 API calls).
+    2. Otherwise run Groq Whisper on the tiny cut clip for Hormozi word-level timing.
+    3. If Groq Whisper hits any error/rate-limit -> fall back cleanly to sliced segments!
+    """
+    sliced_segs: list[TranscriptSegment] = []
+    sliced_words: list[WordTimestamp] = []
+
+    for seg in full_transcript.segments:
+        if seg.end < clip_start_sec or seg.start > clip_end_sec:
+            continue
+        rel_start = max(0.0, seg.start - clip_start_sec)
+        rel_end = min(clip_end_sec - clip_start_sec, seg.end - clip_start_sec)
+        if rel_end <= rel_start:
+            continue
+        seg_words = [
+            WordTimestamp(
+                word=w.word,
+                start=max(0.0, w.start - clip_start_sec),
+                end=min(clip_end_sec - clip_start_sec, w.end - clip_start_sec),
+            )
+            for w in seg.words
+            if w.end >= clip_start_sec and w.start <= clip_end_sec
+        ]
+        sliced_segs.append(TranscriptSegment(start=rel_start, end=rel_end, text=seg.text, words=seg_words))
+        sliced_words.extend(seg_words)
+
+    if full_transcript.has_word_timestamps and sliced_words:
+        return sliced_words, sliced_segs
+
+    # Try clip-level Groq Whisper for crisp word-by-word captions
+    clip_audio = clip_video_path.with_suffix(".mp3")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(clip_video_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "48k",
+                str(clip_audio),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        data = _call_groq_whisper(clip_audio, settings)
+        words = [
+            WordTimestamp(word=str(w["word"]).strip(), start=float(w["start"]), end=float(w["end"]))
+            for w in data.get("words", [])
+            if str(w.get("word", "")).strip()
+        ]
+        segs = [
+            TranscriptSegment(start=float(s["start"]), end=float(s["end"]), text=str(s["text"]).strip())
+            for s in data.get("segments", [])
+            if str(s.get("text", "")).strip()
+        ]
+        if words:
+            return words, segs or sliced_segs
+    except Exception as exc:
+        print(f"[transcriber] Clip Groq Whisper fallback triggered: {exc}")
+    finally:
+        if clip_audio.exists():
+            clip_audio.unlink()
+
+    return [], sliced_segs
+
+
+def maybe_transliterate_to_hinglish(
+    words: list[WordTimestamp],
+    segments: list[TranscriptSegment],
+    settings: Settings,
+) -> tuple[list[WordTimestamp], list[TranscriptSegment]]:
+    """Convert Devanagari script to Roman Hinglish while keeping 1:1 timestamp alignment."""
+    has_devanagari = any(
+        any("\u0900" <= ch <= "\u097f" for ch in item)
+        for item in ([w.word for w in words] + [s.text for s in segments])
+    )
+    if not has_devanagari:
+        return words, segments
+
+    if words:
+        tokens = [w.word for w in words]
+        mapped = _gemini_transliterate_list(tokens, settings)
+        if mapped and len(mapped) == len(words):
+            words = [WordTimestamp(word=m, start=w.start, end=w.end) for w, m in zip(words, mapped)]
+
+    if segments:
+        texts = [s.text for s in segments]
+        mapped_segs = _gemini_transliterate_list(texts, settings)
+        if mapped_segs and len(mapped_segs) == len(segments):
+            segments = [
+                TranscriptSegment(start=s.start, end=s.end, text=m, words=s.words)
+                for s, m in zip(segments, mapped_segs)
+            ]
+
+    return words, segments
+
+
+def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional[list[str]]:
+    if not items:
+        return items
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
+    )
+    prompt = (
+        "Transliterate any Hindi/Devanagari words in the input JSON array into natural Roman Hinglish "
+        "(e.g., 'क्या हाल है' -> 'Kya haal hai'). Keep English words unchanged. "
+        "Return ONLY a JSON array of strings with the EXACT SAME length and order as the input.\n\n"
+        + json.dumps(items, ensure_ascii=False)
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=60)
+        if not resp.ok:
+            return None
+        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        out = json.loads(text)
+        if isinstance(out, list) and len(out) == len(items):
+            return [str(x).strip() or orig for x, orig in zip(out, items)]
+    except Exception as exc:
+        print(f"[transcriber] Hinglish transliteration warning: {exc}")
+    return None

@@ -1,0 +1,104 @@
+"""ASS subtitle generator: Hormozi word-by-word pop captions, phrase fallback, and top hook banner."""
+
+from __future__ import annotations
+
+import textwrap
+from pathlib import Path
+
+from src.config import EditingPreset
+from src.transcriber import TranscriptSegment, WordTimestamp
+
+
+def _ass_time(sec: float) -> str:
+    sec = max(0.0, sec)
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    cs = int(round((s - int(s)) * 100))
+    si = int(s)
+    if cs >= 100:
+        cs = 0
+        si += 1
+    return f"{h}:{m:02d}:{si:02d}.{cs:02d}"
+
+
+def _esc_ass(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+
+
+def generate_ass_subtitles(
+    out_ass_path: Path,
+    width: int,
+    height: int,
+    words: list[WordTimestamp],
+    segments: list[TranscriptSegment],
+    hook_text: str,
+    preset: EditingPreset,
+) -> Path:
+    scale_factor = width / 1080.0
+    cap_font_size = max(36, int(round(preset.font_size * scale_factor)))
+    cap_margin_v = max(80, int(round(preset.caption_margin_v * (height / 1920.0))))
+    hook_font_size = max(32, int(round(52 * scale_factor)))
+    hook_margin_v = max(70, int(round(160 * (height / 1920.0))))
+
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {width}
+PlayResY: {height}
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Caption,{preset.font_name},{cap_font_size},{preset.primary_color_ass},&H000000FF,{preset.outline_color_ass},&H80000000,-1,0,0,0,100,100,0,0,1,{preset.outline_width},{preset.shadow_depth},2,60,60,{cap_margin_v},1
+Style: Hook,{preset.font_name},{hook_font_size},&H00000000,&H000000FF,&H0000FFFF,&H0000FFFF,-1,0,0,0,100,100,0,0,3,18,0,8,70,70,{hook_margin_v},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    events: list[str] = []
+
+    if preset.show_hook_banner and hook_text.strip():
+        wrapped_hook = "\\N".join(textwrap.wrap(hook_text.strip().upper(), width=26)[:2])
+        events.append(
+            f"Dialogue: 2,{_ass_time(0.0)},{_ass_time(preset.hook_duration_sec)},Hook,,0,0,0,,{_esc_ass(wrapped_hook)}"
+        )
+
+    if words:
+        grp_size = max(1, preset.words_per_caption_group)
+        for i in range(0, len(words), grp_size):
+            group = words[i : i + grp_size]
+            for active_idx, active_w in enumerate(group):
+                w_start = active_w.start
+                if active_idx + 1 < len(group):
+                    w_end = max(active_w.end, group[active_idx + 1].start)
+                else:
+                    w_end = active_w.end + 0.05
+                if w_end <= w_start:
+                    w_end = w_start + 0.12
+
+                parts: list[str] = []
+                for j, tok in enumerate(group):
+                    clean_tok = _esc_ass(tok.word.upper())
+                    if j == active_idx:
+                        parts.append(
+                            f"{{\\c{preset.highlight_color_ass}\\fscx114\\fscy114}}{clean_tok}"
+                            f"{{\\c{preset.primary_color_ass}\\fscx100\\fscy100}}"
+                        )
+                    else:
+                        parts.append(clean_tok)
+                events.append(
+                    f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{' '.join(parts)}"
+                )
+    elif segments:
+        # Clean phrase-level fallback when only .srt timestamps are available
+        for seg in segments:
+            if seg.end <= seg.start:
+                continue
+            wrapped = "\\N".join(textwrap.wrap(seg.text.strip(), width=28)[:2])
+            events.append(
+                f"Dialogue: 1,{_ass_time(seg.start)},{_ass_time(seg.end)},Caption,,0,0,0,,{_esc_ass(wrapped)}"
+            )
+
+    out_ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return out_ass_path

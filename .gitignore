@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.env
+
+# Runtime temp & outputs
+work/
+output/
+*.mp4
+*.mkv
+*.mov
+*.mp3
+*.wav
+*.ass
+*.srt
+*.vtt
+
+# Cloudflare / Node
+bot/node_modules/
+bot/.wrangler/
+bot/.dev.vars
+
+# OS
+.DS_Store

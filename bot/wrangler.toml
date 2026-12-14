@@ -1,0 +1,12 @@
+name = "yt-shorts-telegram-bot"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[[kv_namespaces]]
+binding = "BOT_STATE"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+GH_BRANCH = "main"
+# Non-secret IDs can go here or as Wrangler secrets:
+# GH_REPO = "your-github-username/yt-shorts-automation"

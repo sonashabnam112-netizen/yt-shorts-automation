@@ -1,0 +1,176 @@
+"""Main pipeline orchestrator invoked by GitHub Actions."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import traceback
+from pathlib import Path
+
+from src.analyzer import find_viral_clips, write_metadata_file
+from src.config import ASPECT_RATIOS, Settings
+from src.editor import render_short_clip
+from src.gdrive import GDriveClient
+from src.notifier import TelegramNotifier
+from src.transcriber import load_uploaded_transcript, transcribe_video_groq
+
+
+def _probe_video_duration(video_path: Path) -> float:
+    out = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(video_path),
+        ],
+        text=True,
+    ).strip()
+    return float(out)
+
+
+def run_pipeline() -> None:
+    settings = Settings.from_env()
+
+    file_id = os.environ["INPUT_FILE_ID"].strip()
+    file_name = os.getenv("INPUT_FILE_NAME", "").strip()
+    transcript_id = os.getenv("INPUT_TRANSCRIPT_ID", "").strip()
+    aspect_ratio = os.getenv("INPUT_ASPECT_RATIO", "9x16_crop").strip()
+    face_tracking = os.getenv("INPUT_FACE_TRACKING", "single").strip()
+    caption_mode = os.getenv("INPUT_CAPTION_MODE", "english").strip()
+    chat_id = os.getenv("INPUT_CHAT_ID", settings.allowed_telegram_user_id).strip()
+
+    if aspect_ratio not in ASPECT_RATIOS:
+        aspect_ratio = "9x16_crop"
+
+    notifier = TelegramNotifier(settings.telegram_bot_token, chat_id)
+    drive = GDriveClient(settings)
+
+    try:
+        if not file_name:
+            meta = drive.get_file_metadata(file_id)
+            file_name = meta["name"]
+
+        notifier.send_message(
+            f"⚙️ <b>Pipeline Started</b>\n"
+            f"🎬 Video: <code>{file_name}</code>\n"
+            f"📐 Aspect: <code>{aspect_ratio}</code> | 👤 Track: <code>{face_tracking}</code> | 💬 Captions: <code>{caption_mode}</code>",
+            chat_id=chat_id,
+        )
+
+        # 1. Download source video
+        video_path = settings.work_dir / file_name
+        print(f"[main] Downloading video {file_name} ({file_id})...")
+        drive.download_file(file_id, video_path)
+        video_duration = _probe_video_duration(video_path)
+
+        # 2. Load matching transcript if present, otherwise transcribe via Groq Whisper
+        transcript = None
+        matched_transcript_meta = None
+        if transcript_id:
+            matched_transcript_meta = drive.get_file_metadata(transcript_id)
+        else:
+            matched_transcript_meta = drive.find_matching_transcript(settings.raw_folder_id, file_name)
+
+        if matched_transcript_meta:
+            t_path = settings.work_dir / matched_transcript_meta["name"]
+            print(f"[main] Downloading matching transcript: {t_path.name}")
+            drive.download_file(matched_transcript_meta["id"], t_path)
+            transcript = load_uploaded_transcript(t_path)
+
+        if transcript is None:
+            print("[main] No usable timestamped transcript found; running Groq Whisper...")
+            transcript = transcribe_video_groq(video_path, settings.work_dir, settings)
+        else:
+            print(f"[main] Loaded transcript from {transcript.source} ({len(transcript.segments)} segments)")
+
+        # 3. Find viral self-contained clips with Gemini
+        notifier.send_message("🧠 Analyzing transcript for best viral hooks & self-contained clips...", chat_id=chat_id)
+        clips = find_viral_clips(transcript, video_duration, settings, caption_mode)
+        if not clips:
+            raise RuntimeError("Gemini could not find any self-contained viral clips meeting quality criteria.")
+
+        out_dir = settings.work_dir / "output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # 4. Render each Short
+        notifier.send_message(f"🎬 Found <b>{len(clips)}</b> strong clips. Rendering now...", chat_id=chat_id)
+        rendered_files: list[Path] = []
+        for clip in clips:
+            print(f"[main] Rendering Short {clip.index}/{len(clips)}: {clip.filename}")
+            rendered = render_short_clip(
+                source_video=video_path,
+                clip=clip,
+                transcript=transcript,
+                aspect_ratio=aspect_ratio,
+                face_tracking=face_tracking,
+                caption_mode=caption_mode,
+                out_dir=out_dir,
+                settings=settings,
+            )
+            rendered_files.append(rendered)
+
+        # 5. Write metadata.txt
+        meta_txt_path = out_dir / "metadata.txt"
+        write_metadata_file(clips, file_name, meta_txt_path)
+
+        # 6. Upload Shorts + metadata.txt to GDrive /Ready_Shorts/<Video_Stem>/
+        video_stem = Path(file_name).stem
+        ready_subfolder = drive.get_or_create_folder(settings.ready_folder_id, video_stem)
+        drive.upload_file(meta_txt_path, ready_subfolder["id"], mime_type="text/plain")
+        for mp4 in rendered_files:
+            drive.upload_file(mp4, ready_subfolder["id"], mime_type="video/mp4")
+
+        # 7. Deliver to Telegram
+        notifier.send_document(meta_txt_path, caption=f"📝 Metadata for {file_name}", chat_id=chat_id)
+        for clip, mp4 in zip(clips, rendered_files):
+            caption = (
+                f"🔥 <b>Short {clip.index}/{len(clips)}</b> (Score {clip.score:.1f}/10)\n"
+                f"<b>{clip.title}</b>\n"
+                f"{' '.join(clip.hashtags[:8])}"
+            )
+            sent = notifier.send_video(mp4, caption=caption, chat_id=chat_id)
+            if not sent:
+                notifier.send_message(
+                    f"⚠️ <code>{mp4.name}</code> exceeded Telegram 49 MB limit—saved in Google Drive.",
+                    chat_id=chat_id,
+                )
+
+        # 8. Move processed video (+ matching transcript) from /Raw_Videos -> /Processed_Videos
+        drive.move_file(file_id, settings.raw_folder_id, settings.processed_folder_id)
+        if matched_transcript_meta:
+            drive.move_file(
+                matched_transcript_meta["id"],
+                settings.raw_folder_id,
+                settings.processed_folder_id,
+            )
+
+        folder_link = ready_subfolder.get("webViewLink", "")
+        done_msg = (
+            f"✅ <b>All Done!</b>\n"
+            f"Generated <b>{len(rendered_files)}</b> Shorts + <code>metadata.txt</code>.\n"
+            f"📦 Source moved to <code>/Processed_Videos</code>."
+        )
+        if folder_link:
+            done_msg += f"\n📁 <a href=\"{folder_link}\">Open Output Folder in Drive</a>"
+        notifier.send_message(done_msg, chat_id=chat_id)
+
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(tb)
+        notifier.send_error_with_retry(
+            error_text=f"{exc}\n\n{tb[-900:]}",
+            file_id=file_id,
+            aspect_ratio=aspect_ratio,
+            face_tracking=face_tracking,
+            caption_mode=caption_mode,
+            chat_id=chat_id,
+        )
+        raise
+
+
+if __name__ == "__main__":
+    run_pipeline()

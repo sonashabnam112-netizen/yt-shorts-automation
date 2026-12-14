@@ -1,0 +1,555 @@
+/**
+ * Cloudflare Worker: 24/7 Telegram Webhook + GDrive Video Browser + GitHub Actions Trigger
+ *
+ * Required Secrets / Vars:
+ * - TELEGRAM_BOT_TOKEN
+ * - ALLOWED_TELEGRAM_USER_ID
+ * - GDRIVE_CLIENT_ID
+ * - GDRIVE_CLIENT_SECRET
+ * - GDRIVE_REFRESH_TOKEN
+ * - RAW_FOLDER_ID
+ * - GH_PAT (Fine-grained PAT with Actions: Read & Write)
+ * - GH_REPO (e.g. "username/yt-shorts-automation")
+ * - GH_BRANCH (optional, defaults to "main")
+ * Required KV binding:
+ * - BOT_STATE
+ */
+
+const PAGE_SIZE = 6;
+const VIDEO_EXTS = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"];
+const TRANSCRIPT_EXTS = [".json", ".vtt", ".srt", ".txt"];
+
+const AR_CODE_MAP = {
+  "0": "9x16_crop",
+  "1": "9x16_blur",
+  "2": "4x5",
+  "3": "1x1",
+  "4": "16x9",
+};
+const FT_CODE_MAP = { "0": "single", "1": "split", "2": "off" };
+const CAP_CODE_MAP = { "0": "english", "1": "hinglish", "2": "off" };
+
+const LABEL_AR = {
+  "9x16_crop": "9:16 Zoom Crop",
+  "9x16_blur": "9:16 Blur BG",
+  "4x5": "4:5 Portrait",
+  "1x1": "1:1 Square",
+  "16x9": "16:9 Landscape",
+};
+const LABEL_FT = {
+  single: "Single Speaker",
+  split: "2-Person Split",
+  off: "Off",
+};
+const LABEL_CAP = {
+  english: "English",
+  hinglish: "Hinglish (Roman)",
+  off: "Off",
+};
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "GET") {
+      return new Response("yt-shorts-telegram-bot is running.", { status: 200 });
+    }
+    if (request.method !== "POST") {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+
+    try {
+      const update = await request.json();
+      await handleUpdate(update, env);
+    } catch (err) {
+      console.error("Webhook error:", err);
+    }
+    // Always return 200 OK quickly so Telegram never enters retry storms
+    return new Response("OK", { status: 200 });
+  },
+};
+
+async function handleUpdate(update, env) {
+  const msg = update.message;
+  const cb = update.callback_query;
+  const userId = msg?.from?.id ?? cb?.from?.id;
+
+  if (!userId || String(userId) !== String(env.ALLOWED_TELEGRAM_USER_ID)) {
+    if (cb) await answerCallback(env, cb.id, "Unauthorized");
+    return;
+  }
+
+  if (msg) {
+    const chatId = msg.chat.id;
+    const text = (msg.text || "").trim();
+    if (text.startsWith("/start") || text.startsWith("/videos") || text.startsWith("/list")) {
+      await showVideoList(env, chatId, userId, 0, null);
+    } else {
+      await tgCall(env, "sendMessage", {
+        chat_id: chatId,
+        text: "Send /start to browse videos in your Google Drive Raw_Videos folder.",
+      });
+    }
+    return;
+  }
+
+  if (cb) {
+    const chatId = cb.message.chat.id;
+    const messageId = cb.message.message_id;
+    const data = cb.data || "";
+    await answerCallback(env, cb.id);
+
+    if (data === "act:refresh") {
+      await showVideoList(env, chatId, userId, 0, messageId);
+      return;
+    }
+
+    if (data.startsWith("pg:")) {
+      const page = parseInt(data.slice(3), 10) || 0;
+      await showVideoList(env, chatId, userId, page, messageId, true);
+      return;
+    }
+
+    if (data.startsWith("sel:")) {
+      const idx = parseInt(data.slice(4), 10);
+      const listRaw = await env.BOT_STATE.get(`list:${userId}`);
+      const list = listRaw ? JSON.parse(listRaw) : [];
+      const item = list[idx];
+      if (!item) {
+        await showVideoList(env, chatId, userId, 0, messageId);
+        return;
+      }
+      const session = {
+        fileId: item.id,
+        fileName: item.name,
+        transcriptId: item.transcriptId || "",
+        transcriptName: item.transcriptName || "",
+        aspectRatio: "9x16_crop",
+        faceTracking: "single",
+        captionMode: "english",
+      };
+      await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
+      await askAspectRatio(env, chatId, messageId, session);
+      return;
+    }
+
+    if (data === "act:back_ar") {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      await askAspectRatio(env, chatId, messageId, session);
+      return;
+    }
+
+    if (data.startsWith("ar:")) {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      session.aspectRatio = data.slice(3);
+      if (session.aspectRatio === "16x9") {
+        session.faceTracking = "off";
+        await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
+        await askCaptions(env, chatId, messageId, session);
+      } else {
+        await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
+        await askFaceTracking(env, chatId, messageId, session);
+      }
+      return;
+    }
+
+    if (data.startsWith("ft:")) {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      session.faceTracking = data.slice(3);
+      await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
+      await askCaptions(env, chatId, messageId, session);
+      return;
+    }
+
+    if (data.startsWith("cap:")) {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      session.captionMode = data.slice(4);
+      await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
+      await askConfirmation(env, chatId, messageId, session);
+      return;
+    }
+
+    if (data === "act:cancel") {
+      await env.BOT_STATE.delete(`session:${userId}`);
+      await tgCall(env, "editMessageText", {
+        chat_id: chatId,
+        message_id: messageId,
+        text: "❌ Cancelled. Send /start anytime to pick a video.",
+      });
+      return;
+    }
+
+    if (data === "act:go") {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      await launchWorkflow(env, chatId, messageId, session);
+      await env.BOT_STATE.delete(`session:${userId}`);
+      return;
+    }
+
+    if (data.startsWith("r|")) {
+      const parts = data.split("|");
+      if (parts.length === 5) {
+        const [, arC, ftC, capC, fileId] = parts;
+        const meta = await getDriveFileMeta(env, fileId);
+        const videos = await fetchRawFolderVideos(env);
+        const match = videos.find((v) => v.id === fileId);
+        const session = {
+          fileId,
+          fileName: meta?.name || match?.name || fileId,
+          transcriptId: match?.transcriptId || "",
+          transcriptName: match?.transcriptName || "",
+          aspectRatio: AR_CODE_MAP[arC] || "9x16_crop",
+          faceTracking: FT_CODE_MAP[ftC] || "single",
+          captionMode: CAP_CODE_MAP[capC] || "english",
+        };
+        await launchWorkflow(env, chatId, messageId, session);
+      } else {
+        await showVideoList(env, chatId, userId, 0, messageId);
+      }
+    }
+  }
+}
+
+async function getSession(env, userId) {
+  const raw = await env.BOT_STATE.get(`session:${userId}`);
+  return raw ? JSON.parse(raw) : null;
+}
+
+async function showVideoList(env, chatId, userId, page, editMessageId, useCached = false) {
+  let videos = null;
+  if (useCached) {
+    const cached = await env.BOT_STATE.get(`list:${userId}`);
+    if (cached) videos = JSON.parse(cached);
+  }
+  if (!videos) {
+    videos = await fetchRawFolderVideos(env);
+    await env.BOT_STATE.put(`list:${userId}`, JSON.stringify(videos), { expirationTtl: 3600 });
+  }
+
+  if (!videos.length) {
+    const emptyText = "📂 No videos found in your Google Drive <code>Raw_Videos</code> folder.";
+    const markup = { inline_keyboard: [[{ text: "🔄 Refresh", callback_data: "act:refresh" }]] };
+    if (editMessageId) {
+      await tgCall(env, "editMessageText", {
+        chat_id: chatId,
+        message_id: editMessageId,
+        text: emptyText,
+        parse_mode: "HTML",
+        reply_markup: markup,
+      });
+    } else {
+      await tgCall(env, "sendMessage", {
+        chat_id: chatId,
+        text: emptyText,
+        parse_mode: "HTML",
+        reply_markup: markup,
+      });
+    }
+    return;
+  }
+
+  const totalPages = Math.max(1, Math.ceil(videos.length / PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(page, totalPages - 1));
+  const start = safePage * PAGE_SIZE;
+  const slice = videos.slice(start, start + PAGE_SIZE);
+
+  const keyboard = slice.map((v, idx) => {
+    const globalIdx = start + idx;
+    const badge = v.transcriptId ? "📝 " : "";
+    const shortName = v.name.length > 32 ? v.name.slice(0, 29) + "..." : v.name;
+    return [
+      {
+        text: `🎬 ${badge}${shortName} (${formatBytes(v.size)})`,
+        callback_data: `sel:${globalIdx}`,
+      },
+    ];
+  });
+
+  const navRow = [];
+  if (safePage > 0) navRow.push({ text: "⬅️ Prev", callback_data: `pg:${safePage - 1}` });
+  navRow.push({ text: "🔄 Refresh", callback_data: "act:refresh" });
+  if (safePage + 1 < totalPages) navRow.push({ text: "Next ➡️", callback_data: `pg:${safePage + 1}` });
+  keyboard.push(navRow);
+
+  const text =
+    `📂 <b>Select a video to process</b> (Page ${safePage + 1}/${totalPages})\n` +
+    `<i>📝 = matching transcript detected in Drive</i>`;
+
+  if (editMessageId) {
+    await tgCall(env, "editMessageText", {
+      chat_id: chatId,
+      message_id: editMessageId,
+      text,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: keyboard },
+    });
+  } else {
+    await tgCall(env, "sendMessage", {
+      chat_id: chatId,
+      text,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: keyboard },
+    });
+  }
+}
+
+async function askAspectRatio(env, chatId, messageId, session) {
+  const txNote = session.transcriptName ? `\n📝 Transcript: <code>${escHtml(session.transcriptName)}</code>` : "";
+  await tgCall(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    parse_mode: "HTML",
+    text: `🎬 <b>${escHtml(session.fileName)}</b>${txNote}\n\n<b>Step 1/3: Choose Aspect Ratio</b>`,
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "📱 9:16 Zoom Crop", callback_data: "ar:9x16_crop" },
+          { text: "🌫️ 9:16 Blur BG", callback_data: "ar:9x16_blur" },
+        ],
+        [
+          { text: "📐 4:5 Portrait", callback_data: "ar:4x5" },
+          { text: "⬛ 1:1 Square", callback_data: "ar:1x1" },
+        ],
+        [{ text: "🖥️ 16:9 Landscape", callback_data: "ar:16x9" }],
+        [{ text: "⬅️ Back to Videos", callback_data: "act:refresh" }],
+      ],
+    },
+  });
+}
+
+async function askFaceTracking(env, chatId, messageId, session) {
+  await tgCall(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    parse_mode: "HTML",
+    text:
+      `🎬 <b>${escHtml(session.fileName)}</b>\n` +
+      `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n\n` +
+      `<b>Step 2/3: Face Tracking Mode</b>`,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "👤 Single Active Speaker", callback_data: "ft:single" }],
+        [{ text: "👥 2-Person Podcast Split", callback_data: "ft:split" }],
+        [{ text: "🚫 Off (Center Crop / Static)", callback_data: "ft:off" }],
+        [{ text: "⬅️ Back", callback_data: "act:back_ar" }],
+      ],
+    },
+  });
+}
+
+async function askCaptions(env, chatId, messageId, session) {
+  await tgCall(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    parse_mode: "HTML",
+    text:
+      `🎬 <b>${escHtml(session.fileName)}</b>\n` +
+      `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
+      `👤 Face Track: <b>${LABEL_FT[session.faceTracking]}</b>\n\n` +
+      `<b>Step 3/3: Caption Style / Language</b>`,
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "🇬🇧 English", callback_data: "cap:english" },
+          { text: "🇮🇳 Hinglish (Roman)", callback_data: "cap:hinglish" },
+        ],
+        [{ text: "🚫 No Captions", callback_data: "cap:off" }],
+        [{ text: "⬅️ Back", callback_data: "act:back_ar" }],
+      ],
+    },
+  });
+}
+
+async function askConfirmation(env, chatId, messageId, session) {
+  const txLine = session.transcriptName
+    ? `📝 Transcript: <code>${escHtml(session.transcriptName)}</code>`
+    : `🎙️ Transcript: Auto via Groq Whisper`;
+
+  await tgCall(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    parse_mode: "HTML",
+    text:
+      `✅ <b>Ready to Process</b>\n\n` +
+      `🎬 Video: <code>${escHtml(session.fileName)}</code>\n` +
+      `${txLine}\n` +
+      `📐 Aspect Ratio: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
+      `👤 Face Tracking: <b>${LABEL_FT[session.faceTracking]}</b>\n` +
+      `💬 Captions: <b>${LABEL_CAP[session.captionMode]}</b>`,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "🚀 Start Processing", callback_data: "act:go" }],
+        [
+          { text: "⬅️ Change Settings", callback_data: "act:back_ar" },
+          { text: "❌ Cancel", callback_data: "act:cancel" },
+        ],
+      ],
+    },
+  });
+}
+
+async function launchWorkflow(env, chatId, messageId, session) {
+  const branch = env.GH_BRANCH || "main";
+  const url = `https://api.github.com/repos/${env.GH_REPO}/actions/workflows/process_video.yml/dispatches`;
+
+  const ghResp = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.GH_PAT}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "yt-shorts-telegram-bot",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      ref: branch,
+      inputs: {
+        file_id: session.fileId,
+        file_name: session.fileName,
+        transcript_id: session.transcriptId || "",
+        transcript_name: session.transcriptName || "",
+        aspect_ratio: session.aspectRatio,
+        face_tracking: session.faceTracking,
+        caption_mode: session.captionMode,
+        chat_id: String(chatId),
+      },
+    }),
+  });
+
+  if (!ghResp.ok) {
+    const errText = await ghResp.text();
+    await tgCall(env, "editMessageText", {
+      chat_id: chatId,
+      message_id: messageId,
+      parse_mode: "HTML",
+      text: `❌ Failed to trigger GitHub Actions (${ghResp.status}):\n<pre>${escHtml(errText.slice(0, 600))}</pre>`,
+    });
+    return;
+  }
+
+  await tgCall(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    text:
+      `🚀 <b>Workflow Triggered!</b>\n` +
+      `🎬 Video: <code>${escHtml(session.fileName)}</code>\n` +
+      `📐 ${LABEL_AR[session.aspectRatio]} | 👤 ${LABEL_FT[session.faceTracking]} | 💬 ${LABEL_CAP[session.captionMode]}\n\n` +
+      `🔗 <a href="https://github.com/${env.GH_REPO}/actions">Track Live Progress on GitHub Actions</a>\n` +
+      `You'll receive finished Shorts + <code>metadata.txt</code> right here when done.`,
+  });
+}
+
+async function getDriveAccessToken(env) {
+  const cached = await env.BOT_STATE.get("gdrive_access_token");
+  if (cached) return cached;
+
+  const resp = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: env.GDRIVE_CLIENT_ID,
+      client_secret: env.GDRIVE_CLIENT_SECRET,
+      refresh_token: env.GDRIVE_REFRESH_TOKEN,
+      grant_type: "refresh_token",
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Google OAuth refresh failed: ${await resp.text()}`);
+  }
+  const data = await resp.json();
+  await env.BOT_STATE.put("gdrive_access_token", data.access_token, { expirationTtl: 3000 });
+  return data.access_token;
+}
+
+async function fetchRawFolderVideos(env) {
+  const token = await getDriveAccessToken(env);
+  const q = `'${env.RAW_FOLDER_ID}' in parents and trashed = false`;
+  const params = new URLSearchParams({
+    q,
+    orderBy: "modifiedTime desc",
+    pageSize: "100",
+    fields: "files(id,name,mimeType,size,modifiedTime)",
+  });
+
+  const resp = await fetch(`https://www.googleapis.com/drive/v3/files?${params}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!resp.ok) {
+    throw new Error(`Drive list failed: ${await resp.text()}`);
+  }
+  const { files = [] } = await resp.json();
+
+  const transcriptsByStem = {};
+  for (const f of files) {
+    const ext = getExt(f.name);
+    if (TRANSCRIPT_EXTS.includes(ext)) {
+      const stem = getStem(f.name);
+      // Prefer richer formats if multiple exist
+      if (!transcriptsByStem[stem] || TRANSCRIPT_EXTS.indexOf(ext) < TRANSCRIPT_EXTS.indexOf(getExt(transcriptsByStem[stem].name))) {
+        transcriptsByStem[stem] = f;
+      }
+    }
+  }
+
+  const videos = [];
+  for (const f of files) {
+    const isVideo =
+      (f.mimeType && f.mimeType.startsWith("video/")) || VIDEO_EXTS.includes(getExt(f.name));
+    if (!isVideo) continue;
+    const tx = transcriptsByStem[getStem(f.name)];
+    videos.push({
+      id: f.id,
+      name: f.name,
+      size: Number(f.size || 0),
+      transcriptId: tx ? tx.id : "",
+      transcriptName: tx ? tx.name : "",
+    });
+  }
+  return videos;
+}
+
+async function getDriveFileMeta(env, fileId) {
+  const token = await getDriveAccessToken(env);
+  const resp = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?fields=id,name`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return resp.ok ? await resp.json() : null;
+}
+
+async function tgCall(env, method, payload) {
+  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+async function answerCallback(env, callbackQueryId, text = "") {
+  await tgCall(env, "answerCallbackQuery", { callback_query_id: callbackQueryId, text });
+}
+
+function getExt(filename) {
+  const idx = filename.lastIndexOf(".");
+  return idx >= 0 ? filename.slice(idx).toLowerCase() : "";
+}
+
+function getStem(filename) {
+  const idx = filename.lastIndexOf(".");
+  return (idx >= 0 ? filename.slice(0, idx) : filename).toLowerCase();
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return "? MB";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+  return `${Math.round(mb)} MB`;
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
