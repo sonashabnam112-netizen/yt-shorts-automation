@@ -120,7 +120,7 @@ class Settings:
             processed_folder_id=os.environ["PROCESSED_FOLDER_ID"].strip(),
             ready_folder_id=os.environ["READY_FOLDER_ID"].strip(),
             gemini_api_key=os.environ["GEMINI_API_KEY"].strip(),
-            gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
             groq_api_key=os.environ["GROQ_API_KEY"].strip(),
             groq_whisper_model=os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo").strip(),
             telegram_bot_token=os.environ["TELEGRAM_BOT_TOKEN"].strip(),
