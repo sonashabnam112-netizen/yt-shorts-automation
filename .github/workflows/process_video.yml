@@ -28,29 +28,29 @@ on:
         default: "9x16_crop"
         type: choice
         options:
-          - 9x16_crop
-          - 9x16_blur
-          - 4x5
-          - 1x1
-          - 16x9
+          - "9x16_crop"
+          - "9x16_blur"
+          - "4x5"
+          - "1x1"
+          - "16x9"
       face_tracking:
         description: Face tracking mode
         required: true
         default: "single"
         type: choice
         options:
-          - single
-          - split
-          - off
+          - "single"
+          - "split"
+          - "off"
       caption_mode:
         description: Caption style/language
         required: true
         default: "english"
         type: choice
         options:
-          - english
-          - hinglish
-          - off
+          - "english"
+          - "hinglish"
+          - "off"
       chat_id:
         description: Telegram Chat ID
         required: false
