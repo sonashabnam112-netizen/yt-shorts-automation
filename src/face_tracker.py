@@ -11,9 +11,11 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-SAMPLE_EVERY_N_FRAMES = 5
-EMA_ALPHA = 0.16
-SPEAKER_SWITCH_COOLDOWN_SEC = 1.4
+SAMPLE_EVERY_N_FRAMES = 4
+EMA_ALPHA = 0.18
+SPEAKER_SWITCH_COOLDOWN_SEC = 0.45
+SCENE_CUT_MAD_THRESHOLD = 18.0
+SNAP_DISTANCE_THRESHOLD = 0.20
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -58,10 +60,11 @@ def _analyze_active_speaker_centers(
 
     # Track short history of mouth activity for left/center/right buckets
     bucket_activity: dict[int, deque[float]] = {
-        0: deque(maxlen=6),
-        1: deque(maxlen=6),
-        2: deque(maxlen=6),
+        0: deque(maxlen=5),
+        1: deque(maxlen=5),
+        2: deque(maxlen=5),
     }
+    prev_small_gray: Optional[np.ndarray] = None
 
     with mp_face_mesh.FaceMesh(
         static_image_mode=False,
@@ -77,6 +80,16 @@ def _analyze_active_speaker_centers(
                 break
 
             if frame_idx % SAMPLE_EVERY_N_FRAMES == 0:
+                small_gray = cv2.cvtColor(cv2.resize(frame, (64, 36)), cv2.COLOR_BGR2GRAY)
+                is_scene_cut = False
+                if prev_small_gray is not None:
+                    mad = float(np.mean(np.abs(small_gray.astype(np.float32) - prev_small_gray.astype(np.float32))))
+                    if mad > SCENE_CUT_MAD_THRESHOLD:
+                        is_scene_cut = True
+                        for dq in bucket_activity.values():
+                            dq.clear()
+                prev_small_gray = small_gray
+
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 res = face_mesh.process(rgb)
                 if res.multi_face_landmarks:
@@ -89,24 +102,28 @@ def _analyze_active_speaker_centers(
                         lip = _lip_open_ratio(lm)
                         bucket = 0 if cx < 0.35 else (2 if cx > 0.65 else 1)
                         bucket_activity[bucket].append(lip)
-                        # Variance + mean lip opening detects active talking vs closed mouth
                         hist = list(bucket_activity[bucket])
-                        activity = float(np.std(hist) * 2.5 + np.mean(hist)) if hist else lip
+                        # Frame-to-frame lip delta + variance separates talking from static smiling
+                        deltas = [abs(hist[i] - hist[i - 1]) for i in range(1, len(hist))]
+                        motion = float(np.mean(deltas)) if deltas else 0.0
+                        activity = motion * 4.0 + (float(np.std(hist)) * 2.5 if hist else 0.0) + lip * 0.5
                         if activity > best_score:
                             best_score = activity
                             best_x = cx
 
-                    if active_slot_x is None:
+                    if active_slot_x is None or is_scene_cut:
                         active_slot_x = best_x
-                    elif abs(best_x - active_slot_x) > 0.18:
+                        smooth_x = best_x
+                        last_switch_frame = frame_idx
+                    elif abs(best_x - active_slot_x) > SNAP_DISTANCE_THRESHOLD:
                         if (frame_idx - last_switch_frame) >= cooldown_frames:
                             active_slot_x = best_x
+                            # Snap immediately across cuts/split-seams instead of panning slowly
+                            smooth_x = best_x
                             last_switch_frame = frame_idx
                     else:
                         active_slot_x = best_x
-
-                    target_x = active_slot_x
-                    smooth_x = EMA_ALPHA * target_x + (1.0 - EMA_ALPHA) * smooth_x
+                        smooth_x = EMA_ALPHA * best_x + (1.0 - EMA_ALPHA) * smooth_x
 
             if frame_idx < len(centers):
                 centers[frame_idx] = smooth_x

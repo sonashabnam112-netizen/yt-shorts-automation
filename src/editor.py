@@ -27,12 +27,16 @@ def _run_ffmpeg(args: list[str], label: str) -> None:
 
 
 def _cut_raw_segment(source_video: Path, dest_clip: Path, start_sec: float, duration_sec: float) -> None:
+    pre_seek = max(0.0, start_sec - 2.0)
+    fine_seek = max(0.0, start_sec - pre_seek)
     _run_ffmpeg(
         [
             "-ss",
-            f"{start_sec:.3f}",
+            f"{pre_seek:.3f}",
             "-i",
             str(source_video),
+            "-ss",
+            f"{fine_seek:.3f}",
             "-t",
             f"{duration_sec:.3f}",
             "-c:v",

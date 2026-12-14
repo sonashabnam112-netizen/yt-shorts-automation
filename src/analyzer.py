@@ -61,8 +61,8 @@ def _snap_timestamps(
     best_end = min(segs, key=lambda s: abs(s.end - raw_end))
     snapped_end = best_end.end if abs(best_end.end - raw_end) <= 3.5 else raw_end
 
-    snapped_start = max(0.0, snapped_start - 0.15)
-    snapped_end = min(video_duration, snapped_end + 0.25)
+    snapped_start = max(0.0, snapped_start - 0.35)
+    snapped_end = min(video_duration, snapped_end + 0.35)
     return snapped_start, snapped_end
 
 
