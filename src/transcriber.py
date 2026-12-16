@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -477,14 +479,44 @@ def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
     }
+    for attempt in range(1, 3):
+        try:
+            resp = requests.post(url, json=payload, timeout=60)
+            if resp.ok:
+                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                out = json.loads(text)
+                if isinstance(out, list) and len(out) == len(items):
+                    return [str(x).strip() or orig for x, orig in zip(out, items)]
+            elif resp.status_code in (429, 500, 502, 503, 504):
+                time.sleep(attempt * 2)
+                continue
+            break
+        except Exception as exc:
+            print(f"[transcriber] Gemini transliteration warning (attempt {attempt}): {exc}")
+            time.sleep(attempt * 2)
+
+    # Fallback to Groq LLM for Hinglish transliteration if Gemini is busy
     try:
-        resp = requests.post(url, json=payload, timeout=60)
-        if not resp.ok:
-            return None
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-        out = json.loads(text)
-        if isinstance(out, list) and len(out) == len(items):
-            return [str(x).strip() or orig for x, orig in zip(out, items)]
+        groq_model = os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile").strip()
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {settings.groq_api_key}", "Content-Type": "application/json"},
+            json={
+                "model": groq_model,
+                "messages": [
+                    {"role": "system", "content": "Return a JSON object: {\"items\": [...]} with exact same length."},
+                    {"role": "user", "content": prompt.replace("a JSON array of strings", "a JSON object {\"items\": [...]} of strings")},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.1,
+            },
+            timeout=60,
+        )
+        if resp.ok:
+            data = json.loads(resp.json()["choices"][0]["message"]["content"])
+            out = data.get("items", [])
+            if isinstance(out, list) and len(out) == len(items):
+                return [str(x).strip() or orig for x, orig in zip(out, items)]
     except Exception as exc:
-        print(f"[transcriber] Hinglish transliteration warning: {exc}")
+        print(f"[transcriber] Groq transliteration fallback warning: {exc}")
     return None

@@ -59,23 +59,29 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events: list[str] = []
 
     if preset.show_hook_banner and hook_text.strip():
-        wrapped_hook = "\\N".join(textwrap.wrap(hook_text.strip().upper(), width=26)[:2])
+        wrapped_lines = textwrap.wrap(hook_text.strip().upper(), width=26)[:2]
+        wrapped_hook = "\\N".join(_esc_ass(line) for line in wrapped_lines)
         events.append(
-            f"Dialogue: 2,{_ass_time(0.0)},{_ass_time(preset.hook_duration_sec)},Hook,,0,0,0,,{_esc_ass(wrapped_hook)}"
+            f"Dialogue: 2,{_ass_time(0.0)},{_ass_time(preset.hook_duration_sec)},Hook,,0,0,0,,{wrapped_hook}"
         )
 
     if words:
         grp_size = max(1, preset.words_per_caption_group)
+        prev_end = 0.0
         for i in range(0, len(words), grp_size):
             group = words[i : i + grp_size]
+            next_group_start = words[i + grp_size].start if (i + grp_size) < len(words) else None
             for active_idx, active_w in enumerate(group):
-                w_start = active_w.start
+                w_start = max(prev_end, active_w.start)
                 if active_idx + 1 < len(group):
                     w_end = max(active_w.end, group[active_idx + 1].start)
                 else:
                     w_end = active_w.end + 0.05
+                    if next_group_start is not None:
+                        w_end = min(w_end, max(w_start + 0.06, next_group_start - 0.01))
                 if w_end <= w_start:
-                    w_end = w_start + 0.12
+                    w_end = w_start + 0.08
+                prev_end = w_end
 
                 parts: list[str] = []
                 for j, tok in enumerate(group):
@@ -92,12 +98,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 )
     elif segments:
         # Clean phrase-level fallback when only .srt timestamps are available
-        for seg in segments:
+        for idx_s, seg in enumerate(segments):
             if seg.end <= seg.start:
                 continue
-            wrapped = "\\N".join(textwrap.wrap(seg.text.strip(), width=28)[:2])
+            seg_end = seg.end
+            if idx_s + 1 < len(segments):
+                seg_end = min(seg_end, max(seg.start + 0.1, segments[idx_s + 1].start - 0.01))
+            wrapped_lines = textwrap.wrap(seg.text.strip(), width=28)[:2]
+            wrapped = "\\N".join(_esc_ass(line) for line in wrapped_lines)
             events.append(
-                f"Dialogue: 1,{_ass_time(seg.start)},{_ass_time(seg.end)},Caption,,0,0,0,,{_esc_ass(wrapped)}"
+                f"Dialogue: 1,{_ass_time(seg.start)},{_ass_time(seg_end)},Caption,,0,0,0,,{wrapped}"
             )
 
     out_ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")

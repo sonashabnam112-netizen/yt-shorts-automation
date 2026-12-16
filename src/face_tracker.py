@@ -133,44 +133,87 @@ def _analyze_active_speaker_centers(
     return centers
 
 
-def _analyze_split_centers(video_path: Path) -> Optional[tuple[tuple[float, float], tuple[float, float]]]:
-    """Find median left-speaker and right-speaker centers for 2-person podcast split."""
+def _analyze_split_timeline(
+    video_path: Path,
+    total_frames: int,
+) -> list[dict]:
+    """
+    Per-frame layout timeline for 'split' mode:
+    - When 2 distinct speakers are visible -> split top (left speaker) & bottom (right speaker).
+    - When only 1 speaker is visible (single closeup) -> full-frame single crop (no duplicate clone).
+    """
     cap = cv2.VideoCapture(str(video_path))
-    left_pts: list[tuple[float, float]] = []
-    right_pts: list[tuple[float, float]] = []
+    timeline: list[dict] = [{"mode": "single", "cx": 0.5, "cy": 0.45}] * max(total_frames, 1)
 
     mp_face = mp.solutions.face_detection
-    with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.5) as detector:
+    prev_small_gray: Optional[np.ndarray] = None
+    cur_state: dict = {"mode": "single", "cx": 0.5, "cy": 0.45}
+
+    with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.55) as detector:
         idx = 0
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
-            if idx % 10 == 0:
+
+            if idx % SAMPLE_EVERY_N_FRAMES == 0:
+                small_gray = cv2.cvtColor(cv2.resize(frame, (64, 36)), cv2.COLOR_BGR2GRAY)
+                is_cut = False
+                if prev_small_gray is not None:
+                    mad = float(np.mean(np.abs(small_gray.astype(np.float32) - prev_small_gray.astype(np.float32))))
+                    if mad > SCENE_CUT_MAD_THRESHOLD:
+                        is_cut = True
+                prev_small_gray = small_gray
+
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 res = detector.process(rgb)
-                if res.detections and len(res.detections) >= 2:
-                    det_centers = []
-                    for d in res.detections[:2]:
+                if res.detections:
+                    pts = []
+                    for d in res.detections:
                         bb = d.location_data.relative_bounding_box
-                        cx = bb.xmin + bb.width / 2.0
-                        cy = bb.ymin + bb.height / 2.0
-                        det_centers.append((cx, cy))
-                    det_centers.sort(key=lambda p: p[0])
-                    if det_centers[1][0] - det_centers[0][0] > 0.18:
-                        left_pts.append(det_centers[0])
-                        right_pts.append(det_centers[1])
+                        cx = _clamp(bb.xmin + bb.width / 2.0, 0.05, 0.95)
+                        cy = _clamp(bb.ymin + bb.height / 2.0, 0.10, 0.85)
+                        area = max(0.0, bb.width * bb.height)
+                        pts.append((cx, cy, area))
+
+                    # Keep up to 2 largest faces that are meaningfully separated horizontally
+                    pts.sort(key=lambda p: p[2], reverse=True)
+                    if len(pts) >= 2 and abs(pts[0][0] - pts[1][0]) >= 0.22:
+                        two = sorted(pts[:2], key=lambda p: p[0])
+                        target = {
+                            "mode": "split",
+                            "lx": two[0][0],
+                            "ly": two[0][1],
+                            "rx": two[1][0],
+                            "ry": two[1][1],
+                        }
+                        if cur_state["mode"] != "split" or is_cut:
+                            cur_state = target
+                        else:
+                            cur_state = {
+                                "mode": "split",
+                                "lx": EMA_ALPHA * target["lx"] + (1.0 - EMA_ALPHA) * cur_state["lx"],
+                                "ly": EMA_ALPHA * target["ly"] + (1.0 - EMA_ALPHA) * cur_state["ly"],
+                                "rx": EMA_ALPHA * target["rx"] + (1.0 - EMA_ALPHA) * cur_state["rx"],
+                                "ry": EMA_ALPHA * target["ry"] + (1.0 - EMA_ALPHA) * cur_state["ry"],
+                            }
+                    else:
+                        cx, cy, _ = pts[0]
+                        if cur_state["mode"] != "single" or is_cut or abs(cx - cur_state["cx"]) > SNAP_DISTANCE_THRESHOLD:
+                            cur_state = {"mode": "single", "cx": cx, "cy": cy}
+                        else:
+                            cur_state = {
+                                "mode": "single",
+                                "cx": EMA_ALPHA * cx + (1.0 - EMA_ALPHA) * cur_state["cx"],
+                                "cy": EMA_ALPHA * cy + (1.0 - EMA_ALPHA) * cur_state["cy"],
+                            }
+
+            if idx < len(timeline):
+                timeline[idx] = cur_state
             idx += 1
 
     cap.release()
-    if len(left_pts) < 3 or len(right_pts) < 3:
-        return None
-
-    lx = float(np.median([p[0] for p in left_pts]))
-    ly = float(np.median([p[1] for p in left_pts]))
-    rx = float(np.median([p[0] for p in right_pts]))
-    ry = float(np.median([p[1] for p in right_pts]))
-    return (lx, ly), (rx, ry)
+    return timeline
 
 
 def _crop_box_around(
@@ -179,17 +222,23 @@ def _crop_box_around(
     norm_cy: float,
     out_w: int,
     out_h: int,
+    max_width_frac: float = 1.0,
 ) -> np.ndarray:
     src_h, src_w = frame.shape[:2]
     target_ratio = out_w / out_h
     src_ratio = src_w / src_h
 
+    max_w = int(round(src_w * max_width_frac))
     if src_ratio > target_ratio:
         crop_h = src_h
         crop_w = int(round(src_h * target_ratio))
     else:
         crop_w = src_w
         crop_h = int(round(src_w / target_ratio))
+
+    if crop_w > max_w:
+        crop_w = max_w
+        crop_h = min(src_h, max(2, int(round(crop_w / target_ratio))))
 
     cx_px = int(round(norm_cx * src_w))
     cy_px = int(round(norm_cy * src_h))
@@ -213,15 +262,11 @@ def render_tracked_crop(
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     cap.release()
 
-    split_centers = None
-    if mode == "split":
-        split_centers = _analyze_split_centers(input_clip)
-        if split_centers is None:
-            print("[face_tracker] Fewer than 2 distinct speakers detected; falling back to single speaker.")
-            mode = "single"
-
+    split_timeline: list[dict] = []
     single_centers: list[float] = []
-    if mode == "single":
+    if mode == "split":
+        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+    else:
         single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
 
     ffmpeg_cmd = [
@@ -270,12 +315,17 @@ def render_tracked_crop(
             if not ok:
                 break
 
-            if mode == "split" and split_centers is not None:
-                (lx, ly), (rx, ry) = split_centers
-                half_h = target_h // 2
-                top = _crop_box_around(frame, lx, ly, target_w, half_h)
-                bottom = _crop_box_around(frame, rx, ry, target_w, target_h - half_h)
-                out_frame = np.vstack([top, bottom])
+            if mode == "split" and split_timeline:
+                st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
+                if st["mode"] == "split":
+                    half_h = target_h // 2
+                    top = _crop_box_around(frame, st["lx"], st["ly"], target_w, half_h, max_width_frac=0.46)
+                    bottom = _crop_box_around(
+                        frame, st["rx"], st["ry"], target_w, target_h - half_h, max_width_frac=0.46
+                    )
+                    out_frame = np.vstack([top, bottom])
+                else:
+                    out_frame = _crop_box_around(frame, st["cx"], st["cy"], target_w, target_h)
             else:
                 cx = single_centers[idx] if idx < len(single_centers) else (single_centers[-1] if single_centers else 0.5)
                 out_frame = _crop_box_around(frame, cx, 0.45, target_w, target_h)
