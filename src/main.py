@@ -124,7 +124,16 @@ def run_pipeline() -> None:
         for mp4 in rendered_files:
             drive.upload_file(mp4, ready_subfolder["id"], mime_type="video/mp4")
 
-        # 7. Deliver to Telegram
+        # 7. Move processed video (+ matching transcript) from /Raw_Videos -> /Processed_Videos
+        drive.move_file(file_id, settings.raw_folder_id, settings.processed_folder_id)
+        if matched_transcript_meta:
+            drive.move_file(
+                matched_transcript_meta["id"],
+                settings.raw_folder_id,
+                settings.processed_folder_id,
+            )
+
+        # 8. Deliver to Telegram (non-fatal if a file exceeds 49 MB or hits network limits)
         notifier.send_document(meta_txt_path, caption=f"📝 Metadata for {file_name}", chat_id=chat_id)
         for clip, mp4 in zip(clips, rendered_files):
             caption = (
@@ -135,18 +144,9 @@ def run_pipeline() -> None:
             sent = notifier.send_video(mp4, caption=caption, chat_id=chat_id)
             if not sent:
                 notifier.send_message(
-                    f"⚠️ <code>{mp4.name}</code> exceeded Telegram 49 MB limit—saved in Google Drive.",
+                    f"⚠️ Could not attach <code>{mp4.name}</code> directly (size/network)—saved safely in Google Drive.",
                     chat_id=chat_id,
                 )
-
-        # 8. Move processed video (+ matching transcript) from /Raw_Videos -> /Processed_Videos
-        drive.move_file(file_id, settings.raw_folder_id, settings.processed_folder_id)
-        if matched_transcript_meta:
-            drive.move_file(
-                matched_transcript_meta["id"],
-                settings.raw_folder_id,
-                settings.processed_folder_id,
-            )
 
         folder_link = ready_subfolder.get("webViewLink", "")
         done_msg = (

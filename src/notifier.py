@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import requests
 
@@ -28,6 +29,22 @@ class TelegramNotifier:
         self.base_url = f"https://api.telegram.org/bot{bot_token}"
         self.default_chat_id = str(default_chat_id)
 
+    def _post_with_retry(self, label: str, fn: Callable[[], requests.Response], attempts: int = 4) -> Optional[requests.Response]:
+        for attempt in range(1, attempts + 1):
+            try:
+                resp = fn()
+                if resp.ok:
+                    return resp
+                if resp.status_code not in (429, 500, 502, 503, 504):
+                    print(f"[telegram] {label} warning: {resp.status_code} {resp.text[:300]}")
+                    return resp
+                print(f"[telegram] {label} transient HTTP {resp.status_code} (attempt {attempt}/{attempts})")
+            except requests.RequestException as exc:
+                print(f"[telegram] {label} network error (attempt {attempt}/{attempts}): {exc}")
+            if attempt < attempts:
+                time.sleep(attempt * 2)
+        return None
+
     def send_message(
         self,
         text: str,
@@ -45,44 +62,47 @@ class TelegramNotifier:
         if reply_markup:
             payload["reply_markup"] = json.dumps(reply_markup)
 
-        resp = requests.post(f"{self.base_url}/sendMessage", data=payload, timeout=30)
-        if not resp.ok:
-            print(f"[telegram] sendMessage warning: {resp.status_code} {resp.text}")
+        self._post_with_retry(
+            "sendMessage",
+            lambda: requests.post(f"{self.base_url}/sendMessage", data=payload, timeout=30),
+        )
 
     def send_document(self, file_path: Path, caption: str = "", chat_id: Optional[str] = None) -> bool:
         if file_path.stat().st_size > TELEGRAM_MAX_BOT_FILE_BYTES:
             return False
-        with open(file_path, "rb") as fh:
-            resp = requests.post(
-                f"{self.base_url}/sendDocument",
-                data={"chat_id": str(chat_id or self.default_chat_id), "caption": caption[:1000]},
-                files={"document": (file_path.name, fh)},
-                timeout=120,
-            )
-        if not resp.ok:
-            print(f"[telegram] sendDocument warning: {resp.status_code} {resp.text}")
-            return False
-        return True
+
+        def _do_post() -> requests.Response:
+            with open(file_path, "rb") as fh:
+                return requests.post(
+                    f"{self.base_url}/sendDocument",
+                    data={"chat_id": str(chat_id or self.default_chat_id), "caption": caption[:1000]},
+                    files={"document": (file_path.name, fh)},
+                    timeout=120,
+                )
+
+        resp = self._post_with_retry("sendDocument", _do_post)
+        return bool(resp and resp.ok)
 
     def send_video(self, video_path: Path, caption: str = "", chat_id: Optional[str] = None) -> bool:
         if video_path.stat().st_size > TELEGRAM_MAX_BOT_FILE_BYTES:
             print(f"[telegram] Skipping direct upload ({video_path.name} exceeds 49 MB limit)")
             return False
-        with open(video_path, "rb") as fh:
-            resp = requests.post(
-                f"{self.base_url}/sendVideo",
-                data={
-                    "chat_id": str(chat_id or self.default_chat_id),
-                    "caption": caption[:1000],
-                    "supports_streaming": "true",
-                },
-                files={"video": (video_path.name, fh, "video/mp4")},
-                timeout=180,
-            )
-        if not resp.ok:
-            print(f"[telegram] sendVideo warning: {resp.status_code} {resp.text}")
-            return False
-        return True
+
+        def _do_post() -> requests.Response:
+            with open(video_path, "rb") as fh:
+                return requests.post(
+                    f"{self.base_url}/sendVideo",
+                    data={
+                        "chat_id": str(chat_id or self.default_chat_id),
+                        "caption": caption[:1000],
+                        "supports_streaming": "true",
+                    },
+                    files={"video": (video_path.name, fh, "video/mp4")},
+                    timeout=180,
+                )
+
+        resp = self._post_with_retry("sendVideo", _do_post)
+        return bool(resp and resp.ok)
 
     def send_error_with_retry(
         self,
