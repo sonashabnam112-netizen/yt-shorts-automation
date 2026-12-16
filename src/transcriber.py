@@ -479,25 +479,38 @@ def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
     }
-    for attempt in range(1, 3):
+    for model_name in list(dict.fromkeys([settings.gemini_model, "gemini-3.8-flash", "gemini-3.8-flash-lite"])):
+        model_url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={settings.gemini_api_key}"
+        )
         try:
-            resp = requests.post(url, json=payload, timeout=60)
+            resp = requests.post(model_url, json=payload, timeout=60)
             if resp.ok:
                 text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
                 out = json.loads(text)
                 if isinstance(out, list) and len(out) == len(items):
                     return [str(x).strip() or orig for x, orig in zip(out, items)]
-            elif resp.status_code in (429, 500, 502, 503, 504):
-                time.sleep(attempt * 2)
-                continue
-            break
         except Exception as exc:
-            print(f"[transcriber] Gemini transliteration warning (attempt {attempt}): {exc}")
-            time.sleep(attempt * 2)
+            print(f"[transcriber] Gemini {model_name} transliteration warning: {exc}")
 
-    # Fallback to Groq LLM for Hinglish transliteration if Gemini is busy
+    # Fallback to dynamically discovered Groq LLM for Hinglish transliteration
     try:
-        groq_model = os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile").strip()
+        m_resp = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+            timeout=20,
+        )
+        blocked = ("whisper", "tts", "orpheus", "guard", "safeguard", "embed")
+        avail = (
+            [str(x["id"]) for x in m_resp.json().get("data", []) if x.get("id") and not any(b in str(x["id"]).lower() for b in blocked)]
+            if m_resp.ok
+            else []
+        )
+        groq_model = next(
+            (m for m in ("openai/gpt-oss-120b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b", "llama-3.1-8b-instant") if m in avail),
+            avail[0] if avail else "openai/gpt-oss-120b",
+        )
         resp = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {settings.groq_api_key}", "Content-Type": "application/json"},

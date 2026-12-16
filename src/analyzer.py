@@ -169,10 +169,16 @@ TRANSCRIPT:
 """
 
 
-def _call_gemini_json(prompt: str, settings: Settings, attempts: int = 3) -> Optional[dict]:
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
+def _call_gemini_json(prompt: str, settings: Settings, attempts_per_model: int = 2) -> Optional[dict]:
+    candidate_models = list(
+        dict.fromkeys(
+            [
+                settings.gemini_model,
+                "gemini-3.8-flash",
+                "gemini-3.8-flash-lite",
+                "gemini-3.5-flash-lite",
+            ]
+        )
     )
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -182,50 +188,120 @@ def _call_gemini_json(prompt: str, settings: Settings, attempts: int = 3) -> Opt
         },
     }
     last_err = ""
-    for attempt in range(1, attempts + 1):
-        try:
-            resp = requests.post(url, json=payload, timeout=120)
-            if resp.ok:
-                raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(raw_text)
-            last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
-            if resp.status_code not in (429, 500, 502, 503, 504):
-                break
-            print(f"[analyzer] Gemini transient error ({resp.status_code}), attempt {attempt}/{attempts}")
-        except (requests.RequestException, KeyError, json.JSONDecodeError) as exc:
-            last_err = str(exc)
-            print(f"[analyzer] Gemini request exception (attempt {attempt}/{attempts}): {exc}")
-        if attempt < attempts:
-            time.sleep(attempt * 3)
-    print(f"[analyzer] Gemini unavailable after {attempts} tries ({last_err}); falling back to Groq LLM...")
+    for model_name in candidate_models:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={settings.gemini_api_key}"
+        )
+        for attempt in range(1, attempts_per_model + 1):
+            try:
+                resp = requests.post(url, json=payload, timeout=120)
+                if resp.ok:
+                    raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    return json.loads(raw_text)
+                last_err = f"{model_name} HTTP {resp.status_code}: {resp.text[:250]}"
+                if resp.status_code == 404:
+                    print(f"[analyzer] Gemini model {model_name} not available (404), trying next...")
+                    break
+                if resp.status_code not in (429, 500, 502, 503, 504):
+                    break
+                print(f"[analyzer] Gemini {model_name} transient ({resp.status_code}), attempt {attempt}/{attempts_per_model}")
+            except (requests.RequestException, KeyError, json.JSONDecodeError) as exc:
+                last_err = str(exc)
+                print(f"[analyzer] Gemini {model_name} exception (attempt {attempt}/{attempts_per_model}): {exc}")
+            if attempt < attempts_per_model:
+                time.sleep(attempt * 2)
+
+    print(f"[analyzer] Gemini unavailable across models ({last_err}); falling back to Groq LLM...")
     return None
 
 
+def _extract_json_obj(text: str) -> dict:
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
+def _discover_groq_chat_models(settings: Settings) -> list[str]:
+    preferred = [
+        os.getenv("GROQ_LLM_MODEL", "").strip(),
+        "openai/gpt-oss-120b",
+        "llama-3.3-70b-versatile",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
+        "llama-3.1-8b-instant",
+    ]
+    preferred = [m for m in dict.fromkeys(preferred) if m]
+
+    try:
+        resp = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+            timeout=20,
+        )
+        if resp.ok:
+            blocked_terms = ("whisper", "tts", "orpheus", "guard", "safeguard", "embed")
+            available = [
+                str(item["id"])
+                for item in resp.json().get("data", [])
+                if item.get("id") and not any(b in str(item["id"]).lower() for b in blocked_terms)
+            ]
+            ordered = [m for m in preferred if m in available]
+            for m in available:
+                if m not in ordered:
+                    ordered.append(m)
+            if ordered:
+                return ordered
+    except requests.RequestException as exc:
+        print(f"[analyzer] Groq /models discovery warning: {exc}")
+
+    return preferred
+
+
 def _call_groq_json(prompt: str, settings: Settings) -> dict:
-    groq_model = os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile").strip()
+    models = _discover_groq_chat_models(settings)
     headers = {
         "Authorization": f"Bearer {settings.groq_api_key}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "model": groq_model,
-        "messages": [
-            {"role": "system", "content": "You return only valid JSON matching the requested schema."},
-            {"role": "user", "content": prompt},
-        ],
-        "response_format": {"type": "json_object"},
-        "temperature": 0.3,
-    }
-    for attempt in range(1, 4):
-        resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=120)
-        if resp.ok:
-            content = resp.json()["choices"][0]["message"]["content"]
-            return json.loads(content)
-        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
-            time.sleep(attempt * 4)
-            continue
-        raise RuntimeError(f"Groq LLM fallback error ({resp.status_code}): {resp.text[:400]}")
-    raise RuntimeError("Groq LLM fallback failed after retries.")
+    last_err = ""
+    for groq_model in models[:5]:
+        use_json_mode = True
+        for attempt in range(1, 3):
+            payload: dict = {
+                "model": groq_model,
+                "messages": [
+                    {"role": "system", "content": "You return only valid JSON matching the requested schema."},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.3,
+            }
+            if use_json_mode:
+                payload["response_format"] = {"type": "json_object"}
+
+            resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=120)
+            if resp.ok:
+                content = resp.json()["choices"][0]["message"]["content"]
+                return _extract_json_obj(content)
+
+            last_err = f"{groq_model} ({resp.status_code}): {resp.text[:300]}"
+            if resp.status_code == 400 and use_json_mode and "response_format" in resp.text:
+                use_json_mode = False
+                continue
+            if resp.status_code == 404:
+                print(f"[analyzer] Groq model {groq_model} unavailable (404), trying next...")
+                break
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(3)
+                continue
+            break
+
+    raise RuntimeError(f"Groq LLM fallback failed across available models: {last_err}")
 
 
 def find_viral_clips(
@@ -250,7 +326,7 @@ def find_viral_clips(
         caption_mode,
     )
 
-    parsed = _call_gemini_json(prompt, settings, attempts=3)
+    parsed = _call_gemini_json(prompt, settings)
     raw_clips: list[dict] = []
     if parsed is not None:
         raw_clips = parsed.get("clips", [])
