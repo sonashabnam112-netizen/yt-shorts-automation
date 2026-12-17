@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import textwrap
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from src.config import EditingPreset
 from src.transcriber import TranscriptSegment, WordTimestamp
@@ -37,6 +37,7 @@ def generate_ass_subtitles(
     preset: EditingPreset,
     alignment: int = 2,
     margin_v_override: Optional[int] = None,
+    pos_y_for_time: Optional[Callable[[float], int]] = None,
 ) -> Path:
     scale_factor = width / 1080.0
     cap_font_size = max(34, int(round(preset.font_size * scale_factor)))
@@ -101,8 +102,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         )
                     else:
                         parts.append(clean_tok)
+                pos_tag = f"{{\\an5\\pos({width // 2},{pos_y_for_time((w_start + w_end) / 2.0)})}}" if pos_y_for_time else ""
                 events.append(
-                    f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{' '.join(parts)}"
+                    f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{pos_tag}{' '.join(parts)}"
                 )
     elif segments:
         # Clean phrase-level fallback when only .srt timestamps are available
@@ -114,8 +116,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 seg_end = min(seg_end, max(seg.start + 0.1, segments[idx_s + 1].start - 0.01))
             wrapped_lines = textwrap.wrap(seg.text.strip(), width=28)[:2]
             wrapped = "\\N".join(_esc_ass(line) for line in wrapped_lines)
+            pos_tag = f"{{\\an5\\pos({width // 2},{pos_y_for_time((seg.start + seg_end) / 2.0)})}}" if pos_y_for_time else ""
             events.append(
-                f"Dialogue: 1,{_ass_time(seg.start)},{_ass_time(seg_end)},Caption,,0,0,0,,{wrapped}"
+                f"Dialogue: 1,{_ass_time(seg.start)},{_ass_time(seg_end)},Caption,,0,0,0,,{pos_tag}{wrapped}"
             )
 
     out_ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")

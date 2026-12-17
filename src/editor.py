@@ -317,8 +317,10 @@ def render_short_clip(
     _cut_raw_segment(source_video, raw_cut, clip.start_sec, clip.duration)
 
     # 2. Aspect ratio + optional face tracking / Light Cards layout
+    card_is_split: list[bool] = []
+    card_fps = 30.0
     if aspect_ratio == "9x16_cards":
-        render_card_layout(raw_cut, reframed, spec.width, spec.height, face_tracking)
+        _, card_is_split, card_fps = render_card_layout(raw_cut, reframed, spec.width, spec.height, face_tracking)
     elif face_tracking in ("single", "split") and aspect_ratio in ("9x16_crop", "4x5", "1x1"):
         render_tracked_crop(raw_cut, reframed, spec.width, spec.height, face_tracking)
     else:
@@ -331,10 +333,18 @@ def render_short_clip(
         if caption_lang == "hinglish":
             words, segs = maybe_transliterate_to_hinglish(words, segs, settings)
 
-        if face_tracking == "split" and aspect_ratio in ("9x16_cards", "9x16_crop", "4x5", "1x1"):
+        pos_y_fn = None
+        if aspect_ratio == "9x16_cards" and card_is_split:
+            def _card_pos_y(t_sec: float) -> int:
+                f_idx = max(0, min(len(card_is_split) - 1, int(round(t_sec * card_fps))))
+                return 960 if card_is_split[f_idx] else 1440
+
+            pos_y_fn = _card_pos_y
+            align, margin_v = 5, 0
+        elif face_tracking == "split" and aspect_ratio in ("9x16_crop", "4x5", "1x1"):
             align, margin_v = 5, 0  # Exact center divider line between top & bottom speakers
         elif aspect_ratio == "9x16_cards":
-            align, margin_v = 2, 400
+            align, margin_v = 2, 440
         else:
             align, margin_v = 2, None
 
@@ -348,6 +358,7 @@ def render_short_clip(
             preset,
             alignment=align,
             margin_v_override=margin_v,
+            pos_y_for_time=pos_y_fn,
         )
 
     _apply_overlays_and_finalize(reframed, final_mp4, ass_path, preset, settings)

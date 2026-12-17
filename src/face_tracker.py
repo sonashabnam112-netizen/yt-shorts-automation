@@ -148,6 +148,7 @@ def _analyze_split_timeline(
     mp_face = mp.solutions.face_detection
     prev_small_gray: Optional[np.ndarray] = None
     cur_state: dict = {"mode": "single", "cx": 0.5, "cy": 0.45}
+    non_split_streak = 0
 
     with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.55) as detector:
         idx = 0
@@ -176,9 +177,15 @@ def _analyze_split_timeline(
                         area = max(0.0, bb.width * bb.height)
                         pts.append((cx, cy, area))
 
-                    # Keep up to 2 largest faces that are meaningfully separated horizontally
+                    # Keep up to 2 largest faces separated horizontally (ignore tiny background posters)
                     pts.sort(key=lambda p: p[2], reverse=True)
-                    if len(pts) >= 2 and abs(pts[0][0] - pts[1][0]) >= 0.22:
+                    has_two_real_faces = (
+                        len(pts) >= 2
+                        and abs(pts[0][0] - pts[1][0]) >= 0.22
+                        and pts[1][2] >= pts[0][2] * 0.25
+                    )
+                    if has_two_real_faces:
+                        non_split_streak = 0
                         two = sorted(pts[:2], key=lambda p: p[0])
                         target = {
                             "mode": "split",
@@ -198,8 +205,12 @@ def _analyze_split_timeline(
                                 "ry": EMA_ALPHA * target["ry"] + (1.0 - EMA_ALPHA) * cur_state["ry"],
                             }
                     else:
+                        non_split_streak += 1
                         cx, cy, _ = pts[0]
-                        if cur_state["mode"] != "single" or is_cut or abs(cx - cur_state["cx"]) > SNAP_DISTANCE_THRESHOLD:
+                        if cur_state["mode"] == "split" and not is_cut and non_split_streak < 3:
+                            # Hold split briefly if 1 face momentarily turns away without a camera cut
+                            pass
+                        elif cur_state["mode"] != "single" or is_cut or abs(cx - cur_state["cx"]) > SNAP_DISTANCE_THRESHOLD:
                             cur_state = {"mode": "single", "cx": cx, "cy": cy}
                         else:
                             cur_state = {
@@ -223,12 +234,17 @@ def _crop_box_around(
     out_w: int,
     out_h: int,
     max_width_frac: float = 1.0,
+    x_bounds: tuple[float, float] = (0.0, 1.0),
 ) -> np.ndarray:
     src_h, src_w = frame.shape[:2]
     target_ratio = out_w / out_h
     src_ratio = src_w / src_h
 
-    max_w = int(round(src_w * max_width_frac))
+    bound_min_px = int(round(src_w * x_bounds[0]))
+    bound_max_px = int(round(src_w * x_bounds[1]))
+    avail_w = max(2, bound_max_px - bound_min_px)
+
+    max_w = min(avail_w, int(round(src_w * max_width_frac)))
     if src_ratio > target_ratio:
         crop_h = src_h
         crop_w = int(round(src_h * target_ratio))
@@ -243,7 +259,7 @@ def _crop_box_around(
     cx_px = int(round(norm_cx * src_w))
     cy_px = int(round(norm_cy * src_h))
 
-    x1 = int(_clamp(cx_px - crop_w // 2, 0, max(0, src_w - crop_w)))
+    x1 = int(_clamp(cx_px - crop_w // 2, bound_min_px, max(bound_min_px, bound_max_px - crop_w)))
     y1 = int(_clamp(cy_px - crop_h // 2, 0, max(0, src_h - crop_h)))
     cropped = frame[y1 : y1 + crop_h, x1 : x1 + crop_w]
     return cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
@@ -346,9 +362,17 @@ def render_tracked_crop(
             st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
             if st["mode"] == "split":
                 half_h = target_h // 2
-                top = _crop_box_around(frame, st["lx"], st["ly"], target_w, half_h, max_width_frac=0.46)
+                top = _crop_box_around(
+                    frame, st["lx"], st["ly"], target_w, half_h, max_width_frac=0.48, x_bounds=(0.0, 0.495)
+                )
                 bottom = _crop_box_around(
-                    frame, st["rx"], st["ry"], target_w, target_h - half_h, max_width_frac=0.46
+                    frame,
+                    st["rx"],
+                    st["ry"],
+                    target_w,
+                    target_h - half_h,
+                    max_width_frac=0.48,
+                    x_bounds=(0.505, 1.0),
                 )
                 return np.vstack([top, bottom])
             return _crop_box_around(frame, st["cx"], st["cy"], target_w, target_h)
@@ -416,8 +440,8 @@ def render_card_layout(
     target_w: int,
     target_h: int,
     mode: str,
-) -> Path:
-    """Render rounded speaker card(s) on a clean light canvas for 9x16_cards aspect ratio."""
+) -> tuple[Path, list[bool], float]:
+    """Render rounded speaker card(s) on a clean light canvas; returns (path, is_split_frames, fps)."""
     fps, total_frames = _probe_video_meta(input_clip)
 
     split_timeline: list[dict] = []
@@ -427,23 +451,34 @@ def render_card_layout(
     elif mode == "single":
         single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
 
-    # Geometry for 1080x1920: 200px center gap (y=860..1060) between top & bottom cards for captions
+    # Geometry for 1080x1920:
+    # - Split: 200px center gap (y=860..1060) between top & bottom cards for captions at y=960
+    # - Single: card at y=220..1280, leaving clean light margin below for captions at y=1440
     split_boxes = [
         (50, 130, 980, 730, 34),
         (50, 1060, 980, 730, 34),
     ]
-    single_boxes = [(50, 260, 980, 1060, 36)]
+    single_boxes = [(50, 220, 980, 1060, 36)]
 
     split_bg, split_slots = _build_light_canvas_with_shadows(target_w, target_h, split_boxes)
     single_bg, single_slots = _build_light_canvas_with_shadows(target_w, target_h, single_boxes)
+
+    is_split_frames = [
+        (mode == "split" and bool(split_timeline) and st["mode"] == "split")
+        for st in (split_timeline if split_timeline else [{"mode": "single"}] * max(total_frames, 1))
+    ]
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
         if mode == "split" and split_timeline:
             st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
             if st["mode"] == "split":
                 out = split_bg.copy()
-                top_card = _crop_box_around(frame, st["lx"], st["ly"], 980, 730, max_width_frac=0.46)
-                bot_card = _crop_box_around(frame, st["rx"], st["ry"], 980, 730, max_width_frac=0.46)
+                top_card = _crop_box_around(
+                    frame, st["lx"], st["ly"], 980, 730, max_width_frac=0.48, x_bounds=(0.0, 0.495)
+                )
+                bot_card = _crop_box_around(
+                    frame, st["rx"], st["ry"], 980, 730, max_width_frac=0.48, x_bounds=(0.505, 1.0)
+                )
                 _paste_card(out, top_card, split_slots[0])
                 _paste_card(out, bot_card, split_slots[1])
                 return out
@@ -462,4 +497,5 @@ def render_card_layout(
         _paste_card(out, card, single_slots[0])
         return out
 
-    return _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    return output_clip, is_split_frames, fps
