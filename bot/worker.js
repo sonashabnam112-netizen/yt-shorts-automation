@@ -26,8 +26,9 @@ const AR_CODE_MAP = {
   "3": "1x1",
   "4": "16x9",
   "5": "9x16_cards",
+  "6": "9x16_glass",
 };
-const FT_CODE_MAP = { "0": "single", "1": "split", "2": "off" };
+const FT_CODE_MAP = { "0": "single", "1": "split", "2": "off", "3": "fixed_split" };
 const CAP_CODE_MAP = {
   "0": "english",
   "1": "hinglish",
@@ -40,13 +41,15 @@ const LABEL_AR = {
   "9x16_crop": "9:16 Zoom Crop",
   "9x16_blur": "9:16 Blur BG",
   "9x16_cards": "9:16 Light Cards",
+  "9x16_glass": "9:16 Glass Cards",
   "4x5": "4:5 Portrait",
   "1x1": "1:1 Square",
   "16x9": "16:9 Landscape",
 };
 const LABEL_FT = {
   single: "Single Speaker",
-  split: "2-Person Split",
+  split: "2-Person Smart Split",
+  fixed_split: "50/50 Fixed Split (No Track)",
   off: "Off",
 };
 const LABEL_CAP = {
@@ -321,12 +324,13 @@ async function askAspectRatio(env, chatId, messageId, session) {
         ],
         [
           { text: "🃏 9:16 Light Cards", callback_data: "ar:9x16_cards" },
-          { text: "📐 4:5 Portrait", callback_data: "ar:4x5" },
+          { text: "🪩 9:16 Glass Cards", callback_data: "ar:9x16_glass" },
         ],
         [
+          { text: "📐 4:5 Portrait", callback_data: "ar:4x5" },
           { text: "⬛ 1:1 Square", callback_data: "ar:1x1" },
-          { text: "🖥️ 16:9 Landscape", callback_data: "ar:16x9" },
         ],
+        [{ text: "🖥️ 16:9 Landscape", callback_data: "ar:16x9" }],
         [{ text: "⬅️ Back to Videos", callback_data: "act:refresh" }],
       ],
     },
@@ -345,7 +349,8 @@ async function askFaceTracking(env, chatId, messageId, session) {
     reply_markup: {
       inline_keyboard: [
         [{ text: "👤 Single Active Speaker", callback_data: "ft:single" }],
-        [{ text: "👥 2-Person Podcast Split", callback_data: "ft:split" }],
+        [{ text: "👥 2-Person Smart Split", callback_data: "ft:split" }],
+        [{ text: "✂️ 50/50 Fixed Split (No Track)", callback_data: "ft:fixed_split" }],
         [{ text: "🚫 Off (Center Crop / Static)", callback_data: "ft:off" }],
         [{ text: "⬅️ Back", callback_data: "act:back_ar" }],
       ],

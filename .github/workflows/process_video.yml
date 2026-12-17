@@ -31,6 +31,7 @@ on:
           - "9x16_crop"
           - "9x16_blur"
           - "9x16_cards"
+          - "9x16_glass"
           - "4x5"
           - "1x1"
           - "16x9"
@@ -42,6 +43,7 @@ on:
         options:
           - "single"
           - "split"
+          - "fixed_split"
           - "off"
       caption_mode:
         description: Caption style/language

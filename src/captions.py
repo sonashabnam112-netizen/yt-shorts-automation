@@ -27,6 +27,11 @@ def _esc_ass(text: str) -> str:
     return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
 
 
+def _fmt_mmss(sec: int) -> str:
+    m, s = divmod(max(0, sec), 60)
+    return f"{m}:{s:02d}"
+
+
 def generate_ass_subtitles(
     out_ass_path: Path,
     width: int,
@@ -38,6 +43,8 @@ def generate_ass_subtitles(
     alignment: int = 2,
     margin_v_override: Optional[int] = None,
     pos_y_for_time: Optional[Callable[[float], int]] = None,
+    glass_header: str = "",
+    glass_duration_sec: float = 0.0,
 ) -> Path:
     scale_factor = width / 1080.0
     cap_font_size = max(34, int(round(preset.font_size * scale_factor)))
@@ -59,11 +66,30 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Caption,{preset.font_name},{cap_font_size},{preset.primary_color_ass},&H000000FF,{preset.outline_color_ass},{back_colour},{bold_flag},0,0,0,100,100,0,0,1,{preset.outline_width},{preset.shadow_depth},{alignment},70,70,{cap_margin_v},1
 Style: Hook,{preset.font_name},{hook_font_size},&H00000000,&H000000FF,&H0000FFFF,&H0000FFFF,-1,0,0,0,100,100,0,0,3,18,0,8,70,70,{hook_margin_v},1
+Style: GlassUI,Noto Sans,29,&H00F8F8FA&,&H000000FF,&H00000000&,&H00000000&,-1,0,0,0,100,100,1.2,0,1,0,0,5,10,10,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events: list[str] = []
+
+    if glass_duration_sec > 0.0:
+        if glass_header.strip():
+            short_hdr = _esc_ass(glass_header.strip().upper()[:28])
+            events.append(
+                f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(glass_duration_sec)},GlassUI,,0,0,0,,{{\\an5\\pos(562,162)}}{short_hdr}"
+            )
+        total_i = max(1, int(round(glass_duration_sec)))
+        total_lbl = _fmt_mmss(total_i)
+        for sec_i in range(total_i + 1):
+            t0 = float(sec_i)
+            t1 = min(glass_duration_sec + 0.2, float(sec_i + 1))
+            if t1 <= t0:
+                continue
+            cur_lbl = _fmt_mmss(min(sec_i, total_i))
+            events.append(
+                f"Dialogue: 3,{_ass_time(t0)},{_ass_time(t1)},GlassUI,,0,0,0,,{{\\an5\\b0\\fs25\\pos(760,1747)}}{cur_lbl} / {total_lbl}"
+            )
 
     if preset.show_hook_banner and hook_text.strip():
         wrapped_lines = textwrap.wrap(hook_text.strip().upper(), width=26)[:2]

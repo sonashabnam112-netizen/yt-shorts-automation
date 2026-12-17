@@ -18,8 +18,9 @@ AR_SHORT_CODE = {
     "1x1": "3",
     "16x9": "4",
     "9x16_cards": "5",
+    "9x16_glass": "6",
 }
-FT_SHORT_CODE = {"single": "0", "split": "1", "off": "2"}
+FT_SHORT_CODE = {"single": "0", "split": "1", "off": "2", "fixed_split": "3"}
 CAP_SHORT_CODE = {
     "english": "0",
     "hinglish": "1",

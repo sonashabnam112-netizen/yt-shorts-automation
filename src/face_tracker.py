@@ -235,6 +235,7 @@ def _crop_box_around(
     out_h: int,
     max_width_frac: float = 1.0,
     x_bounds: tuple[float, float] = (0.0, 1.0),
+    anchor_y: float = 0.5,
 ) -> np.ndarray:
     src_h, src_w = frame.shape[:2]
     target_ratio = out_w / out_h
@@ -260,7 +261,7 @@ def _crop_box_around(
     cy_px = int(round(norm_cy * src_h))
 
     x1 = int(_clamp(cx_px - crop_w // 2, bound_min_px, max(bound_min_px, bound_max_px - crop_w)))
-    y1 = int(_clamp(cy_px - crop_h // 2, 0, max(0, src_h - crop_h)))
+    y1 = int(_clamp(cy_px - int(round(crop_h * anchor_y)), 0, max(0, src_h - crop_h)))
     cropped = frame[y1 : y1 + crop_h, x1 : x1 + crop_w]
     return cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
 
@@ -347,17 +348,24 @@ def render_tracked_crop(
     target_h: int,
     mode: str,
 ) -> Path:
-    """Apply 'single' active-speaker tracking or 'split' 2-person podcast crop via FFmpeg pipe."""
+    """Apply 'single', 'split' (smart), or 'fixed_split' (50/50 static) crop via FFmpeg pipe."""
     fps, total_frames = _probe_video_meta(input_clip)
 
     split_timeline: list[dict] = []
     single_centers: list[float] = []
     if mode == "split":
         split_timeline = _analyze_split_timeline(input_clip, total_frames)
-    else:
+    elif mode == "single":
         single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        if mode == "fixed_split":
+            half_h = target_h // 2
+            top = _crop_box_around(frame, 0.25, 0.45, target_w, half_h, max_width_frac=0.50, x_bounds=(0.0, 0.50))
+            bottom = _crop_box_around(
+                frame, 0.75, 0.45, target_w, target_h - half_h, max_width_frac=0.50, x_bounds=(0.50, 1.0)
+            )
+            return np.vstack([top, bottom])
         if mode == "split" and split_timeline:
             st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
             if st["mode"] == "split":
@@ -464,11 +472,20 @@ def render_card_layout(
     single_bg, single_slots = _build_light_canvas_with_shadows(target_w, target_h, single_boxes)
 
     is_split_frames = [
-        (mode == "split" and bool(split_timeline) and st["mode"] == "split")
+        True
+        if mode == "fixed_split"
+        else (mode == "split" and bool(split_timeline) and st["mode"] == "split")
         for st in (split_timeline if split_timeline else [{"mode": "single"}] * max(total_frames, 1))
     ]
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        if mode == "fixed_split":
+            out = split_bg.copy()
+            top_card = _crop_box_around(frame, 0.25, 0.45, 980, 730, max_width_frac=0.50, x_bounds=(0.0, 0.50))
+            bot_card = _crop_box_around(frame, 0.75, 0.45, 980, 730, max_width_frac=0.50, x_bounds=(0.50, 1.0))
+            _paste_card(out, top_card, split_slots[0])
+            _paste_card(out, bot_card, split_slots[1])
+            return out
         if mode == "split" and split_timeline:
             st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
             if st["mode"] == "split":
@@ -483,7 +500,7 @@ def render_card_layout(
                 _paste_card(out, bot_card, split_slots[1])
                 return out
             out = single_bg.copy()
-            card = _crop_box_around(frame, st["cx"], st["cy"], 980, 1060)
+            card = _crop_box_around(frame, st["cx"], st["cy"], 980, 1060, anchor_y=0.38)
             _paste_card(out, card, single_slots[0])
             return out
 
@@ -493,9 +510,245 @@ def render_card_layout(
             else (single_centers[-1] if (mode == "single" and single_centers) else 0.5)
         )
         out = single_bg.copy()
-        card = _crop_box_around(frame, cx, 0.45, 980, 1060)
+        card = _crop_box_around(frame, cx, 0.45, 980, 1060, anchor_y=0.38)
         _paste_card(out, card, single_slots[0])
         return out
+
+    _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    return output_clip, is_split_frames, fps
+
+
+def _make_rounded_border_rgba(w: int, h: int, radius: int, thickness: int) -> np.ndarray:
+    """Return RGBA border strip with subtle purple-to-cyan neon glow."""
+    outer = _make_rounded_mask(w, h, radius)
+    inner = np.zeros((h, w), dtype=np.uint8)
+    iw, ih = max(2, w - 2 * thickness), max(2, h - 2 * thickness)
+    ir = max(1, radius - thickness)
+    inner[thickness : thickness + ih, thickness : thickness + iw] = _make_rounded_mask(iw, ih, ir)
+    ring_alpha = cv2.subtract(outer, inner)
+
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    y_grad = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    # Soft violet-white top -> cyan-pink bottom rim
+    r_ch = (210 * (1.0 - y_grad) + 235 * y_grad).astype(np.uint8)
+    g_ch = (180 * (1.0 - y_grad) + 210 * y_grad).astype(np.uint8)
+    b_ch = (255 * (1.0 - y_grad) + 245 * y_grad).astype(np.uint8)
+    rgba[:, :, 0] = b_ch
+    rgba[:, :, 1] = g_ch
+    rgba[:, :, 2] = r_ch
+    rgba[:, :, 3] = ring_alpha
+    return rgba
+
+
+def _alpha_composite_rgba(canvas: np.ndarray, overlay_rgba: np.ndarray, x: int = 0, y: int = 0) -> None:
+    oh, ow = overlay_rgba.shape[:2]
+    roi = canvas[y : y + oh, x : x + ow]
+    a = overlay_rgba[:, :, 3:4].astype(np.uint16)
+    inv = (255 - overlay_rgba[:, :, 3:4]).astype(np.uint16)
+    blended = (overlay_rgba[:, :, :3].astype(np.uint16) * a + roi.astype(np.uint16) * inv) // 255
+    canvas[y : y + oh, x : x + ow] = blended.astype(np.uint8)
+
+
+def _apply_frosted_pill(
+    canvas: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    pill_mask_u16: np.ndarray,
+    pill_inv_u16: np.ndarray,
+    border_rgba: np.ndarray,
+    tint_bgr: tuple[int, int, int] = (58, 48, 46),
+    tint_strength: float = 0.42,
+) -> None:
+    roi = canvas[y : y + h, x : x + w]
+    small = cv2.resize(roi, (max(8, w // 6), max(8, h // 6)), interpolation=cv2.INTER_AREA)
+    blurred = cv2.resize(cv2.GaussianBlur(small, (9, 9), 4), (w, h), interpolation=cv2.INTER_LINEAR)
+    tinted = (blurred.astype(np.float32) * (1.0 - tint_strength) + np.array(tint_bgr, dtype=np.float32) * tint_strength).astype(np.uint8)
+    blended = (tinted.astype(np.uint16) * pill_mask_u16 + roi.astype(np.uint16) * pill_inv_u16) // 255
+    canvas[y : y + h, x : x + w] = blended.astype(np.uint8)
+    _alpha_composite_rgba(canvas, border_rgba, x, y)
+
+
+def _build_stacked_glass_backdrop_rgba(target_w: int, target_h: int) -> np.ndarray:
+    """Precompute tilted stacked glass card silhouettes behind the main frame."""
+    layer = np.zeros((target_h, target_w, 4), dtype=np.uint8)
+    cx, cy = target_w // 2, target_h // 2 + 10
+    for angle, alpha_fill in ((-5.5, 42), (4.5, 52)):
+        card = np.zeros((target_h, target_w), dtype=np.uint8)
+        bw, bh = 860, 1340
+        x0, y0 = cx - bw // 2, cy - bh // 2
+        card[y0 : y0 + bh, x0 : x0 + bw] = _make_rounded_mask(bw, bh, 42)
+        rot_m = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+        rot_mask = cv2.warpAffine(card, rot_m, (target_w, target_h))
+        # Subtle glass edge highlight
+        edge = cv2.Canny(rot_mask, 50, 150)
+        edge = cv2.dilate(edge, np.ones((2, 2), np.uint8))
+
+        fill_a = ((rot_mask.astype(np.uint16) * alpha_fill) // 255).astype(np.uint8)
+        layer[:, :, 0] = np.maximum(layer[:, :, 0], 195)
+        layer[:, :, 1] = np.maximum(layer[:, :, 1], 180)
+        layer[:, :, 2] = np.maximum(layer[:, :, 2], 190)
+        layer[:, :, 3] = np.clip(layer[:, :, 3].astype(np.uint16) + fill_a, 0, 220).astype(np.uint8)
+        layer[edge > 0, 0:3] = (235, 225, 240)
+        layer[edge > 0, 3] = np.maximum(layer[edge > 0, 3], 130)
+    return layer
+
+
+def render_glass_layout(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+) -> tuple[Path, list[bool], float]:
+    """
+    Render Glassmorphic Podcast Cards layout:
+    - Blurred moving studio background
+    - Stacked translucent card silhouettes + neon-rimmed main frame
+    - Top header pill, center frosted caption pill, and live bottom progress bar
+    """
+    fps, total_frames = _probe_video_meta(input_clip)
+
+    split_timeline: list[dict] = []
+    single_centers: list[float] = []
+    if mode == "split":
+        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+    elif mode == "single":
+        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+
+    is_split_frames = [
+        True
+        if mode == "fixed_split"
+        else (mode == "split" and bool(split_timeline) and st["mode"] == "split")
+        for st in (split_timeline if split_timeline else [{"mode": "single"}] * max(total_frames, 1))
+    ]
+
+    # Static precomputed geometry for 1080x1920
+    stacked_rgba = _build_stacked_glass_backdrop_rgba(target_w, target_h)
+    frame_x, frame_y, frame_w, frame_h = 110, 250, 860, 1390
+    frame_mask = _make_rounded_mask(frame_w, frame_h, 38)
+    frame_a = frame_mask[:, :, None].astype(np.uint16)
+    frame_inv = (255 - frame_mask)[:, :, None].astype(np.uint16)
+    frame_border = _make_rounded_border_rgba(frame_w, frame_h, 38, 4)
+
+    # Top header pill (y=125), Center frosted caption pill (y=875), Bottom player pill (y=1705)
+    pills = {}
+    for key, (px, py, pw, ph, pr) in (
+        ("top", (200, 125, 680, 74, 37)),
+        ("mid", (80, 875, 920, 170, 34)),
+        ("bot", (95, 1705, 890, 84, 42)),
+    ):
+        pm = _make_rounded_mask(pw, ph, pr)
+        pills[key] = (
+            px,
+            py,
+            pw,
+            ph,
+            pm[:, :, None].astype(np.uint16),
+            (255 - pm)[:, :, None].astype(np.uint16),
+            _make_rounded_border_rgba(pw, ph, pr, 2),
+        )
+
+    slot_w = frame_w - 20  # 840
+    top_slot_h = 678
+    bot_slot_h = 678
+    single_slot_h = frame_h - 20  # 1370
+
+    # Precompute progress bar gradient colors (Cyan -> Violet -> Magenta in BGR)
+    bar_x0, bar_x1, bar_y, bar_h = 185, 650, 1743, 8
+    bar_w = bar_x1 - bar_x0
+    bar_t = np.linspace(0.0, 1.0, bar_w, dtype=np.float32)
+    bar_grad = np.zeros((bar_h, bar_w, 3), dtype=np.uint8)
+    bar_grad[:, :, 0] = (245 * (1.0 - bar_t) + 190 * bar_t).astype(np.uint8)
+    bar_grad[:, :, 1] = (225 * (1.0 - bar_t) + 100 * bar_t).astype(np.uint8)
+    bar_grad[:, :, 2] = (50 * (1.0 - bar_t) + 255 * bar_t).astype(np.uint8)
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        # 1. Moving blurred darkened background (fast 1/4-res blur)
+        bg_crop = _crop_box_around(frame, 0.5, 0.5, 270, 480)
+        bg_blur = cv2.GaussianBlur(bg_crop, (33, 33), 12)
+        canvas = (cv2.resize(bg_blur, (target_w, target_h), interpolation=cv2.INTER_LINEAR).astype(np.float32) * 0.48).astype(np.uint8)
+
+        # 2. Stacked translucent glass silhouettes
+        _alpha_composite_rgba(canvas, stacked_rgba, 0, 0)
+
+        # 3. Inner video content inside rounded main frame
+        inner = np.full((frame_h, frame_w, 3), (26, 22, 32), dtype=np.uint8)
+        use_split = False
+        lx, ly, rx, ry = 0.25, 0.45, 0.75, 0.45
+        scx, scy = 0.5, 0.45
+
+        if mode == "fixed_split":
+            use_split = True
+        elif mode == "split" and split_timeline:
+            st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
+            if st["mode"] == "split":
+                use_split = True
+                lx, ly, rx, ry = st["lx"], st["ly"], st["rx"], st["ry"]
+            else:
+                scx, scy = st["cx"], st["cy"]
+        elif mode == "single" and single_centers:
+            scx = single_centers[idx] if idx < len(single_centers) else single_centers[-1]
+
+        if use_split:
+            x_b_l = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
+            x_b_r = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
+            top_c = _crop_box_around(frame, lx, ly, slot_w, top_slot_h, max_width_frac=0.50, x_bounds=x_b_l)
+            bot_c = _crop_box_around(frame, rx, ry, slot_w, bot_slot_h, max_width_frac=0.50, x_bounds=x_b_r)
+            inner[10 : 10 + top_slot_h, 10 : 10 + slot_w] = top_c
+            inner[10 + top_slot_h + 14 : 10 + top_slot_h + 14 + bot_slot_h, 10 : 10 + slot_w] = bot_c
+        else:
+            single_c = _crop_box_around(frame, scx, scy, slot_w, single_slot_h, anchor_y=0.35)
+            inner[10 : 10 + single_slot_h, 10 : 10 + slot_w] = single_c
+
+        roi = canvas[frame_y : frame_y + frame_h, frame_x : frame_x + frame_w]
+        canvas[frame_y : frame_y + frame_h, frame_x : frame_x + frame_w] = (
+            (inner.astype(np.uint16) * frame_a + roi.astype(np.uint16) * frame_inv) // 255
+        ).astype(np.uint8)
+        _alpha_composite_rgba(canvas, frame_border, frame_x, frame_y)
+
+        # 4. Frosted top header pill + equalizer bars
+        tx, ty, tw, th, t_a, t_inv, t_b = pills["top"]
+        _apply_frosted_pill(canvas, tx, ty, tw, th, t_a, t_inv, t_b, tint_bgr=(45, 38, 42), tint_strength=0.45)
+        bar_colors = ((240, 220, 90), (245, 170, 210), (240, 220, 90), (220, 140, 245))
+        bar_heights = (14, 24, 18, 12)
+        for bi, (bc, bh) in enumerate(zip(bar_colors, bar_heights)):
+            bx = tx + 34 + bi * 7
+            # Subtle pulse animation on equalizer bars
+            pulse = int(4 * np.sin(idx * 0.25 + bi))
+            cur_h = max(8, bh + pulse)
+            cv2.line(canvas, (bx, ty + th // 2 - cur_h // 2), (bx, ty + th // 2 + cur_h // 2), bc, 3, cv2.LINE_AA)
+
+        # 5. Center frosted glass pill behind captions
+        mx, my, mw, mh, m_a, m_inv, m_b = pills["mid"]
+        _apply_frosted_pill(canvas, mx, my, mw, mh, m_a, m_inv, m_b, tint_bgr=(64, 54, 58), tint_strength=0.40)
+
+        # 6. Bottom frosted player bar + live progress track + icons
+        bx, by, bw_p, bh_p, b_a, b_inv, b_b = pills["bot"]
+        _apply_frosted_pill(canvas, bx, by, bw_p, bh_p, b_a, b_inv, b_b, tint_bgr=(48, 42, 46), tint_strength=0.48)
+        # Pause icon
+        cv2.rectangle(canvas, (bx + 42, by + 29), (bx + 48, by + 55), (240, 240, 245), -1)
+        cv2.rectangle(canvas, (bx + 54, by + 29), (bx + 60, by + 55), (240, 240, 245), -1)
+        # Track background + neon fill
+        cv2.rectangle(canvas, (bar_x0, bar_y), (bar_x1, bar_y + bar_h), (145, 140, 150), -1)
+        prog = _clamp(idx / max(total_frames - 1, 1), 0.02, 1.0)
+        fill_w = max(4, int(round(bar_w * prog)))
+        canvas[bar_y : bar_y + bar_h, bar_x0 : bar_x0 + fill_w] = bar_grad[:, :fill_w]
+        knob_x = bar_x0 + fill_w
+        cv2.circle(canvas, (knob_x, bar_y + bar_h // 2), 11, (240, 180, 255), -1, cv2.LINE_AA)
+        cv2.circle(canvas, (knob_x, bar_y + bar_h // 2), 6, (255, 255, 255), -1, cv2.LINE_AA)
+        # Speaker icon (right side of bottom pill)
+        sx, sy = bx + bw_p - 102, by + 42
+        pts_spk = np.array([[sx - 10, sy - 6], [sx - 3, sy - 6], [sx + 5, sy - 13], [sx + 5, sy + 13], [sx - 3, sy + 6], [sx - 10, sy + 6]])
+        cv2.fillPoly(canvas, [pts_spk], (240, 240, 245))
+        cv2.ellipse(canvas, (sx + 7, sy), (7, 10), 0, -50, 50, (240, 240, 245), 2, cv2.LINE_AA)
+        # Bookmark icon
+        kmx, kmy = bx + bw_p - 52, by + 29
+        pts_bm = np.array([[kmx, kmy], [kmx + 18, kmy], [kmx + 18, kmy + 26], [kmx + 9, kmy + 18], [kmx, kmy + 26]])
+        cv2.polylines(canvas, [pts_bm], True, (240, 240, 245), 2, cv2.LINE_AA)
+
+        return canvas
 
     _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
     return output_clip, is_split_frames, fps

@@ -455,17 +455,31 @@ def get_clip_caption_words(
     return [], sliced_segs
 
 
+def _has_hindi_or_urdu(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if (
+            0x0900 <= code <= 0x097F  # Devanagari (Hindi)
+            or 0x0600 <= code <= 0x06FF  # Arabic / Urdu
+            or 0x0750 <= code <= 0x077F  # Arabic Supplement
+            or 0xFB50 <= code <= 0xFDFF  # Arabic Presentation Forms-A
+            or 0xFE70 <= code <= 0xFEFF  # Arabic Presentation Forms-B
+        ):
+            return True
+    return False
+
+
 def maybe_transliterate_to_hinglish(
     words: list[WordTimestamp],
     segments: list[TranscriptSegment],
     settings: Settings,
 ) -> tuple[list[WordTimestamp], list[TranscriptSegment]]:
-    """Convert Devanagari script to Roman Hinglish while keeping 1:1 timestamp alignment."""
-    has_devanagari = any(
-        any("\u0900" <= ch <= "\u097f" for ch in item)
+    """Convert Devanagari (Hindi) & Arabic/Urdu scripts to Roman Hinglish while keeping English untouched."""
+    has_non_latin = any(
+        _has_hindi_or_urdu(item)
         for item in ([w.word for w in words] + [s.text for s in segments])
     )
-    if not has_devanagari:
+    if not has_non_latin:
         return words, segments
 
     if words:
@@ -496,9 +510,9 @@ def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional
         batch = items[start_idx : start_idx + batch_size]
         indexed_in = [{"i": idx, "w": tok} for idx, tok in enumerate(batch)]
         prompt = (
-            "Transliterate any Hindi/Devanagari words into clean natural Roman Hinglish "
-            "(e.g., 'अच्छा फ्रोडी' -> 'achha fraudy', 'तेल बेच' -> 'tel bech'). "
-            "Keep English words unchanged. "
+            "Transliterate any Hindi (Devanagari) or Urdu (Arabic script) words into clean natural Roman Hinglish "
+            "(e.g., 'अच्छा फ्रोडी' -> 'achha fraudy', 'یہ کیا بات ہے' -> 'ye kya baat hai', 'तेल बेच' -> 'tel bech'). "
+            "Keep all English words completely unchanged in English. "
             'Return ONLY valid JSON: {"items": [{"i": 0, "t": "..."}, ...]} matching every input index i.\n\n'
             + json.dumps(indexed_in, ensure_ascii=False)
         )
