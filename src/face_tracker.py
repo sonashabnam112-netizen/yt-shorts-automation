@@ -249,26 +249,14 @@ def _crop_box_around(
     return cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
 
 
-def render_tracked_crop(
+def _pipe_frames_to_ffmpeg(
     input_clip: Path,
     output_clip: Path,
     target_w: int,
     target_h: int,
-    mode: str,
+    fps: float,
+    build_frame,
 ) -> Path:
-    """Apply 'single' active-speaker tracking or 'split' 2-person podcast crop via FFmpeg pipe."""
-    cap = cv2.VideoCapture(str(input_clip))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    cap.release()
-
-    split_timeline: list[dict] = []
-    single_centers: list[float] = []
-    if mode == "split":
-        split_timeline = _analyze_split_timeline(input_clip, total_frames)
-    else:
-        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
-
     ffmpeg_cmd = [
         "ffmpeg",
         "-y",
@@ -314,22 +302,7 @@ def render_tracked_crop(
             ok, frame = cap.read()
             if not ok:
                 break
-
-            if mode == "split" and split_timeline:
-                st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
-                if st["mode"] == "split":
-                    half_h = target_h // 2
-                    top = _crop_box_around(frame, st["lx"], st["ly"], target_w, half_h, max_width_frac=0.46)
-                    bottom = _crop_box_around(
-                        frame, st["rx"], st["ry"], target_w, target_h - half_h, max_width_frac=0.46
-                    )
-                    out_frame = np.vstack([top, bottom])
-                else:
-                    out_frame = _crop_box_around(frame, st["cx"], st["cy"], target_w, target_h)
-            else:
-                cx = single_centers[idx] if idx < len(single_centers) else (single_centers[-1] if single_centers else 0.5)
-                out_frame = _crop_box_around(frame, cx, 0.45, target_w, target_h)
-
+            out_frame = build_frame(frame, idx)
             proc.stdin.write(out_frame.tobytes())
             idx += 1
     finally:
@@ -338,6 +311,155 @@ def render_tracked_crop(
         stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
         rc = proc.wait()
         if rc != 0:
-            raise RuntimeError(f"FFmpeg tracked crop failed ({rc}): {stderr_out[-600:]}")
+            raise RuntimeError(f"FFmpeg video pipe failed ({rc}): {stderr_out[-600:]}")
 
     return output_clip
+
+
+def _probe_video_meta(video_path: Path) -> tuple[float, int]:
+    cap = cv2.VideoCapture(str(video_path))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+    return fps, total_frames
+
+
+def render_tracked_crop(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+) -> Path:
+    """Apply 'single' active-speaker tracking or 'split' 2-person podcast crop via FFmpeg pipe."""
+    fps, total_frames = _probe_video_meta(input_clip)
+
+    split_timeline: list[dict] = []
+    single_centers: list[float] = []
+    if mode == "split":
+        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+    else:
+        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        if mode == "split" and split_timeline:
+            st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
+            if st["mode"] == "split":
+                half_h = target_h // 2
+                top = _crop_box_around(frame, st["lx"], st["ly"], target_w, half_h, max_width_frac=0.46)
+                bottom = _crop_box_around(
+                    frame, st["rx"], st["ry"], target_w, target_h - half_h, max_width_frac=0.46
+                )
+                return np.vstack([top, bottom])
+            return _crop_box_around(frame, st["cx"], st["cy"], target_w, target_h)
+        cx = single_centers[idx] if idx < len(single_centers) else (single_centers[-1] if single_centers else 0.5)
+        return _crop_box_around(frame, cx, 0.45, target_w, target_h)
+
+    return _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+
+
+def _make_rounded_mask(w: int, h: int, radius: int) -> np.ndarray:
+    """Return smooth anti-aliased uint8 alpha mask (h, w) via 2x supersampling."""
+    sw, sh, sr = w * 2, h * 2, radius * 2
+    mask = np.zeros((sh, sw), dtype=np.uint8)
+    cv2.rectangle(mask, (sr, 0), (sw - sr, sh), 255, -1)
+    cv2.rectangle(mask, (0, sr), (sw, sh - sr), 255, -1)
+    for cx, cy in ((sr, sr), (sw - sr, sr), (sr, sh - sr), (sw - sr, sh - sr)):
+        cv2.circle(mask, (cx, cy), sr, 255, -1)
+    return cv2.resize(mask, (w, h), interpolation=cv2.INTER_AREA)
+
+
+def _build_light_canvas_with_shadows(
+    target_w: int,
+    target_h: int,
+    boxes: list[tuple[int, int, int, int, int]],
+) -> tuple[np.ndarray, list[tuple[int, int, int, int, np.ndarray, np.ndarray]]]:
+    """Precompute soft off-white canvas with baked drop-shadows and reusable alpha masks."""
+    grad = np.linspace(0.0, 1.0, target_h, dtype=np.float32)[:, None, None]
+    top_bgr = np.array([247, 245, 244], dtype=np.float32)   # #F4F5F7
+    bot_bgr = np.array([240, 234, 229], dtype=np.float32)   # #E5EAF0
+    canvas = (top_bgr * (1.0 - grad) + bot_bgr * grad).astype(np.uint8)
+    canvas = np.broadcast_to(canvas, (target_h, target_w, 3)).copy()
+
+    # Bake soft Gaussian drop shadow for each card box onto the static canvas
+    shadow_layer = np.zeros((target_h, target_w), dtype=np.float32)
+    slot_masks: list[tuple[int, int, int, int, np.ndarray, np.ndarray]] = []
+    for x, y, w, h, r in boxes:
+        mask = _make_rounded_mask(w, h, r)
+        sy = min(target_h - h, y + 12)
+        shadow_layer[sy : sy + h, x : x + w] = np.maximum(
+            shadow_layer[sy : sy + h, x : x + w], mask.astype(np.float32) / 255.0
+        )
+        alpha_u16 = mask[:, :, None].astype(np.uint16)
+        inv_u16 = (255 - mask)[:, :, None].astype(np.uint16)
+        slot_masks.append((x, y, w, h, alpha_u16, inv_u16))
+
+    shadow_blur = cv2.GaussianBlur(shadow_layer, (45, 45), 14) * 0.14
+    canvas = np.clip(canvas.astype(np.float32) * (1.0 - shadow_blur[:, :, None]), 0, 255).astype(np.uint8)
+    return canvas, slot_masks
+
+
+def _paste_card(
+    canvas: np.ndarray,
+    card_img: np.ndarray,
+    slot: tuple[int, int, int, int, np.ndarray, np.ndarray],
+) -> None:
+    x, y, w, h, alpha_u16, inv_u16 = slot
+    roi = canvas[y : y + h, x : x + w]
+    blended = (card_img.astype(np.uint16) * alpha_u16 + roi.astype(np.uint16) * inv_u16) // 255
+    canvas[y : y + h, x : x + w] = blended.astype(np.uint8)
+
+
+def render_card_layout(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+) -> Path:
+    """Render rounded speaker card(s) on a clean light canvas for 9x16_cards aspect ratio."""
+    fps, total_frames = _probe_video_meta(input_clip)
+
+    split_timeline: list[dict] = []
+    single_centers: list[float] = []
+    if mode == "split":
+        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+    elif mode == "single":
+        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+
+    # Geometry for 1080x1920: 200px center gap (y=860..1060) between top & bottom cards for captions
+    split_boxes = [
+        (50, 130, 980, 730, 34),
+        (50, 1060, 980, 730, 34),
+    ]
+    single_boxes = [(50, 260, 980, 1060, 36)]
+
+    split_bg, split_slots = _build_light_canvas_with_shadows(target_w, target_h, split_boxes)
+    single_bg, single_slots = _build_light_canvas_with_shadows(target_w, target_h, single_boxes)
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        if mode == "split" and split_timeline:
+            st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
+            if st["mode"] == "split":
+                out = split_bg.copy()
+                top_card = _crop_box_around(frame, st["lx"], st["ly"], 980, 730, max_width_frac=0.46)
+                bot_card = _crop_box_around(frame, st["rx"], st["ry"], 980, 730, max_width_frac=0.46)
+                _paste_card(out, top_card, split_slots[0])
+                _paste_card(out, bot_card, split_slots[1])
+                return out
+            out = single_bg.copy()
+            card = _crop_box_around(frame, st["cx"], st["cy"], 980, 1060)
+            _paste_card(out, card, single_slots[0])
+            return out
+
+        cx = (
+            single_centers[idx]
+            if (mode == "single" and idx < len(single_centers))
+            else (single_centers[-1] if (mode == "single" and single_centers) else 0.5)
+        )
+        out = single_bg.copy()
+        card = _crop_box_around(frame, cx, 0.45, 980, 1060)
+        _paste_card(out, card, single_slots[0])
+        return out
+
+    return _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)

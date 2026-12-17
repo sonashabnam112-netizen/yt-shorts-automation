@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 
 from src.analyzer import find_viral_clips, write_metadata_file
-from src.config import ASPECT_RATIOS, Settings
+from src.config import ASPECT_RATIOS, Settings, parse_caption_mode
 from src.editor import render_short_clip
 from src.gdrive import GDriveClient
 from src.notifier import TelegramNotifier
@@ -89,7 +89,8 @@ def run_pipeline() -> None:
 
         # 3. Find viral self-contained clips with Gemini
         notifier.send_message("🧠 Analyzing transcript for best viral hooks & self-contained clips...", chat_id=chat_id)
-        clips = find_viral_clips(transcript, video_duration, settings, caption_mode)
+        caption_lang, _ = parse_caption_mode(caption_mode)
+        clips = find_viral_clips(transcript, video_duration, settings, caption_lang)
         if not clips:
             raise RuntimeError("Gemini could not find any self-contained viral clips meeting quality criteria.")
 

@@ -17,9 +17,16 @@ AR_SHORT_CODE = {
     "4x5": "2",
     "1x1": "3",
     "16x9": "4",
+    "9x16_cards": "5",
 }
 FT_SHORT_CODE = {"single": "0", "split": "1", "off": "2"}
-CAP_SHORT_CODE = {"english": "0", "hinglish": "1", "off": "2"}
+CAP_SHORT_CODE = {
+    "english": "0",
+    "hinglish": "1",
+    "off": "2",
+    "english_minimal": "3",
+    "hinglish_minimal": "4",
+}
 
 
 class TelegramNotifier:

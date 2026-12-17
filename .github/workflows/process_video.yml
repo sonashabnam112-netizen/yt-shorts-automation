@@ -30,6 +30,7 @@ on:
         options:
           - "9x16_crop"
           - "9x16_blur"
+          - "9x16_cards"
           - "4x5"
           - "1x1"
           - "16x9"
@@ -49,7 +50,9 @@ on:
         type: choice
         options:
           - "english"
+          - "english_minimal"
           - "hinglish"
+          - "hinglish_minimal"
           - "off"
       chat_id:
         description: Telegram Chat ID

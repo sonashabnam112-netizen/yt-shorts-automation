@@ -25,13 +25,21 @@ const AR_CODE_MAP = {
   "2": "4x5",
   "3": "1x1",
   "4": "16x9",
+  "5": "9x16_cards",
 };
 const FT_CODE_MAP = { "0": "single", "1": "split", "2": "off" };
-const CAP_CODE_MAP = { "0": "english", "1": "hinglish", "2": "off" };
+const CAP_CODE_MAP = {
+  "0": "english",
+  "1": "hinglish",
+  "2": "off",
+  "3": "english_minimal",
+  "4": "hinglish_minimal",
+};
 
 const LABEL_AR = {
   "9x16_crop": "9:16 Zoom Crop",
   "9x16_blur": "9:16 Blur BG",
+  "9x16_cards": "9:16 Light Cards",
   "4x5": "4:5 Portrait",
   "1x1": "1:1 Square",
   "16x9": "16:9 Landscape",
@@ -42,8 +50,10 @@ const LABEL_FT = {
   off: "Off",
 };
 const LABEL_CAP = {
-  english: "English",
-  hinglish: "Hinglish (Roman)",
+  english: "English (Hormozi)",
+  english_minimal: "English (Minimal)",
+  hinglish: "Hinglish (Hormozi)",
+  hinglish_minimal: "Hinglish (Minimal)",
   off: "Off",
 };
 
@@ -310,10 +320,13 @@ async function askAspectRatio(env, chatId, messageId, session) {
           { text: "🌫️ 9:16 Blur BG", callback_data: "ar:9x16_blur" },
         ],
         [
+          { text: "🃏 9:16 Light Cards", callback_data: "ar:9x16_cards" },
           { text: "📐 4:5 Portrait", callback_data: "ar:4x5" },
-          { text: "⬛ 1:1 Square", callback_data: "ar:1x1" },
         ],
-        [{ text: "🖥️ 16:9 Landscape", callback_data: "ar:16x9" }],
+        [
+          { text: "⬛ 1:1 Square", callback_data: "ar:1x1" },
+          { text: "🖥️ 16:9 Landscape", callback_data: "ar:16x9" },
+        ],
         [{ text: "⬅️ Back to Videos", callback_data: "act:refresh" }],
       ],
     },
@@ -353,8 +366,12 @@ async function askCaptions(env, chatId, messageId, session) {
     reply_markup: {
       inline_keyboard: [
         [
-          { text: "🇬🇧 English", callback_data: "cap:english" },
-          { text: "🇮🇳 Hinglish (Roman)", callback_data: "cap:hinglish" },
+          { text: "🇬🇧 EN Hormozi", callback_data: "cap:english" },
+          { text: "🇬🇧 EN Minimal", callback_data: "cap:english_minimal" },
+        ],
+        [
+          { text: "🇮🇳 HI Hormozi", callback_data: "cap:hinglish" },
+          { text: "🇮🇳 HI Minimal", callback_data: "cap:hinglish_minimal" },
         ],
         [{ text: "🚫 No Captions", callback_data: "cap:off" }],
         [{ text: "⬅️ Back", callback_data: "act:back_ar" }],

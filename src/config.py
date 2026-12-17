@@ -20,6 +20,7 @@ class AspectSpec:
 ASPECT_RATIOS: dict[str, AspectSpec] = {
     "9x16_crop": AspectSpec(1080, 1920, "9:16 Zoom Crop"),
     "9x16_blur": AspectSpec(1080, 1920, "9:16 Blur BG"),
+    "9x16_cards": AspectSpec(1080, 1920, "9:16 Light Cards"),
     "4x5": AspectSpec(1080, 1350, "4:5 Portrait"),
     "1x1": AspectSpec(1080, 1080, "1:1 Square"),
     "16x9": AspectSpec(1920, 1080, "16:9 Landscape"),
@@ -44,6 +45,10 @@ class EditingPreset:
     hook_duration_sec: float
     bg_music_volume: float      # 0.0 = off, e.g. 0.08 = subtle background music
     watermark_text: str         # Empty string = disabled
+    uppercase_captions: bool = True
+    active_pop_scale: int = 114
+    bold_base: bool = True
+    enable_loudnorm: bool = True
 
 
 EDITING_PRESETS: dict[str, EditingPreset] = {
@@ -62,6 +67,10 @@ EDITING_PRESETS: dict[str, EditingPreset] = {
         hook_duration_sec=3.2,
         bg_music_volume=0.0,
         watermark_text="",
+        uppercase_captions=True,
+        active_pop_scale=114,
+        bold_base=True,
+        enable_loudnorm=True,
     ),
     "clean_podcast": EditingPreset(
         name="clean_podcast",
@@ -78,8 +87,66 @@ EDITING_PRESETS: dict[str, EditingPreset] = {
         hook_duration_sec=3.0,
         bg_music_volume=0.0,
         watermark_text="",
+        uppercase_captions=True,
+        active_pop_scale=110,
+        bold_base=True,
+        enable_loudnorm=True,
+    ),
+    "minimal_light": EditingPreset(
+        name="minimal_light",
+        font_name="Noto Sans",
+        font_size=50,
+        primary_color_ass="&H00271811&",    # Dark Slate (#111827 in BGR)
+        highlight_color_ass="&H00EB6325&",  # Royal Blue (#2563EB in BGR)
+        outline_color_ass="&H00FFFFFF&",
+        outline_width=0,
+        shadow_depth=0,
+        words_per_caption_group=5,
+        caption_margin_v=360,
+        show_hook_banner=False,
+        hook_duration_sec=3.0,
+        bg_music_volume=0.0,
+        watermark_text="",
+        uppercase_captions=False,
+        active_pop_scale=100,
+        bold_base=False,
+        enable_loudnorm=True,
+    ),
+    "minimal_dark": EditingPreset(
+        name="minimal_dark",
+        font_name="Noto Sans",
+        font_size=52,
+        primary_color_ass="&H00FFFFFF&",
+        highlight_color_ass="&H00F8BD38&",  # Sky Blue (#38BDF8 in BGR)
+        outline_color_ass="&H00000000&",
+        outline_width=3,
+        shadow_depth=2,
+        words_per_caption_group=5,
+        caption_margin_v=300,
+        show_hook_banner=False,
+        hook_duration_sec=3.0,
+        bg_music_volume=0.0,
+        watermark_text="",
+        uppercase_captions=False,
+        active_pop_scale=100,
+        bold_base=False,
+        enable_loudnorm=True,
     ),
 }
+
+
+def parse_caption_mode(caption_mode: str) -> tuple[str, str]:
+    """Return (language, style) from caption_mode string."""
+    mode = (caption_mode or "english").strip().lower()
+    if mode == "off":
+        return "off", "off"
+    if mode.endswith("_minimal"):
+        lang = mode.removesuffix("_minimal")
+        return lang, "minimal"
+    if mode.endswith("_hormozi"):
+        lang = mode.removesuffix("_hormozi")
+        return lang, "hormozi"
+    return mode, "hormozi"
 
 
 @dataclass

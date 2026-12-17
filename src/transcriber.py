@@ -52,6 +52,17 @@ def _parse_ts(ts_str: str) -> float:
     return float(parts[0])
 
 
+def _synthesize_words_for_segment(text: str, start: float, end: float) -> list[WordTimestamp]:
+    tokens = [tok for tok in text.strip().split() if tok]
+    if not tokens or end <= start:
+        return []
+    step = (end - start) / len(tokens)
+    return [
+        WordTimestamp(word=tok, start=start + idx * step, end=start + (idx + 1) * step)
+        for idx, tok in enumerate(tokens)
+    ]
+
+
 def _probe_duration(media_path: Path) -> float:
     cmd = [
         "ffprobe",
@@ -326,12 +337,23 @@ def transcribe_video_groq(video_path: Path, work_dir: Path, settings: Settings) 
             for seg in raw_segs:
                 s_start = float(seg["start"]) + offset
                 s_end = float(seg["end"]) + offset
-                seg_words = [w for w in chunk_words if w.start >= s_start - 0.15 and w.end <= s_end + 0.15]
                 txt = str(seg.get("text", "")).strip()
-                if txt:
-                    all_segments.append(
-                        TranscriptSegment(start=s_start, end=s_end, text=txt, words=seg_words)
+                if not txt or s_end <= s_start:
+                    continue
+                seg_words = [
+                    WordTimestamp(
+                        word=w.word,
+                        start=max(s_start, w.start),
+                        end=min(s_end + 0.2, max(w.start + 0.05, w.end)),
                     )
+                    for w in chunk_words
+                    if w.start >= s_start - 0.15 and w.start < s_end + 0.15
+                ]
+                if not seg_words and chunk_words:
+                    seg_words = _synthesize_words_for_segment(txt, s_start, s_end)
+                all_segments.append(
+                    TranscriptSegment(start=s_start, end=s_end, text=txt, words=seg_words)
+                )
         elif chunk_words:
             for i in range(0, len(chunk_words), 10):
                 grp = chunk_words[i : i + 10]
@@ -381,6 +403,8 @@ def get_clip_caption_words(
             for w in seg.words
             if w.end >= clip_start_sec and w.start <= clip_end_sec
         ]
+        if full_transcript.has_word_timestamps and not seg_words and seg.text.strip():
+            seg_words = _synthesize_words_for_segment(seg.text, rel_start, rel_end)
         sliced_segs.append(TranscriptSegment(start=rel_start, end=rel_end, text=seg.text, words=seg_words))
         sliced_words.extend(seg_words)
 
@@ -465,16 +489,27 @@ def maybe_transliterate_to_hinglish(
 def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional[list[str]]:
     if not items:
         return items
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
-    )
-    prompt = (
-        "Transliterate any Hindi/Devanagari words in the input JSON array into natural Roman Hinglish "
-        "(e.g., 'क्या हाल है' -> 'Kya haal hai'). Keep English words unchanged. "
-        "Return ONLY a JSON array of strings with the EXACT SAME length and order as the input.\n\n"
-        + json.dumps(items, ensure_ascii=False)
-    )
+
+    result = list(items)
+    batch_size = 25
+    for start_idx in range(0, len(items), batch_size):
+        batch = items[start_idx : start_idx + batch_size]
+        indexed_in = [{"i": idx, "w": tok} for idx, tok in enumerate(batch)]
+        prompt = (
+            "Transliterate any Hindi/Devanagari words into clean natural Roman Hinglish "
+            "(e.g., 'अच्छा फ्रोडी' -> 'achha fraudy', 'तेल बेच' -> 'tel bech'). "
+            "Keep English words unchanged. "
+            'Return ONLY valid JSON: {"items": [{"i": 0, "t": "..."}, ...]} matching every input index i.\n\n'
+            + json.dumps(indexed_in, ensure_ascii=False)
+        )
+        mapped = _transliterate_batch_llm(prompt, len(batch), settings)
+        for idx, tok in mapped.items():
+            if 0 <= idx < len(batch) and tok:
+                result[start_idx + idx] = tok
+    return result
+
+
+def _transliterate_batch_llm(prompt: str, expected_len: int, settings: Settings) -> dict[int, str]:
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
@@ -488,9 +523,10 @@ def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional
             resp = requests.post(model_url, json=payload, timeout=60)
             if resp.ok:
                 text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                out = json.loads(text)
-                if isinstance(out, list) and len(out) == len(items):
-                    return [str(x).strip() or orig for x, orig in zip(out, items)]
+                parsed = json.loads(text)
+                rows = parsed.get("items", []) if isinstance(parsed, dict) else []
+                if rows:
+                    return {int(r["i"]): str(r["t"]).strip() for r in rows if "i" in r and "t" in r}
         except Exception as exc:
             print(f"[transcriber] Gemini {model_name} transliteration warning: {exc}")
 
@@ -508,7 +544,7 @@ def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional
             else []
         )
         groq_model = next(
-            (m for m in ("openai/gpt-oss-120b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b", "llama-3.1-8b-instant") if m in avail),
+            (m for m in ("openai/gpt-oss-120b", "llama-3.3-70b-versatile", "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "llama-3.1-8b-instant") if m in avail),
             avail[0] if avail else "openai/gpt-oss-120b",
         )
         resp = requests.post(
@@ -517,8 +553,8 @@ def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional
             json={
                 "model": groq_model,
                 "messages": [
-                    {"role": "system", "content": "Return a JSON object: {\"items\": [...]} with exact same length."},
-                    {"role": "user", "content": prompt.replace("a JSON array of strings", "a JSON object {\"items\": [...]} of strings")},
+                    {"role": "system", "content": 'Return ONLY valid JSON: {"items": [{"i": 0, "t": "..."}]}.'},
+                    {"role": "user", "content": prompt},
                 ],
                 "response_format": {"type": "json_object"},
                 "temperature": 0.1,
@@ -527,9 +563,9 @@ def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional
         )
         if resp.ok:
             data = json.loads(resp.json()["choices"][0]["message"]["content"])
-            out = data.get("items", [])
-            if isinstance(out, list) and len(out) == len(items):
-                return [str(x).strip() or orig for x, orig in zip(out, items)]
+            rows = data.get("items", []) if isinstance(data, dict) else []
+            if rows:
+                return {int(r["i"]): str(r["t"]).strip() for r in rows if "i" in r and "t" in r}
     except Exception as exc:
         print(f"[transcriber] Groq transliteration fallback warning: {exc}")
-    return None
+    return {}

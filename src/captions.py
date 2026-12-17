@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import textwrap
 from pathlib import Path
+from typing import Optional
 
 from src.config import EditingPreset
 from src.transcriber import TranscriptSegment, WordTimestamp
@@ -34,12 +35,17 @@ def generate_ass_subtitles(
     segments: list[TranscriptSegment],
     hook_text: str,
     preset: EditingPreset,
+    alignment: int = 2,
+    margin_v_override: Optional[int] = None,
 ) -> Path:
     scale_factor = width / 1080.0
-    cap_font_size = max(36, int(round(preset.font_size * scale_factor)))
-    cap_margin_v = max(80, int(round(preset.caption_margin_v * (height / 1920.0))))
+    cap_font_size = max(34, int(round(preset.font_size * scale_factor)))
+    base_margin = preset.caption_margin_v if margin_v_override is None else margin_v_override
+    cap_margin_v = 0 if alignment == 5 else max(60, int(round(base_margin * (height / 1920.0))))
     hook_font_size = max(32, int(round(52 * scale_factor)))
     hook_margin_v = max(70, int(round(160 * (height / 1920.0))))
+    bold_flag = -1 if preset.bold_base else 0
+    back_colour = "&H00000000&" if preset.outline_width == 0 and preset.shadow_depth == 0 else "&H80000000&"
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -50,7 +56,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,{preset.font_name},{cap_font_size},{preset.primary_color_ass},&H000000FF,{preset.outline_color_ass},&H80000000,-1,0,0,0,100,100,0,0,1,{preset.outline_width},{preset.shadow_depth},2,60,60,{cap_margin_v},1
+Style: Caption,{preset.font_name},{cap_font_size},{preset.primary_color_ass},&H000000FF,{preset.outline_color_ass},{back_colour},{bold_flag},0,0,0,100,100,0,0,1,{preset.outline_width},{preset.shadow_depth},{alignment},70,70,{cap_margin_v},1
 Style: Hook,{preset.font_name},{hook_font_size},&H00000000,&H000000FF,&H0000FFFF,&H0000FFFF,-1,0,0,0,100,100,0,0,3,18,0,8,70,70,{hook_margin_v},1
 
 [Events]
@@ -76,7 +82,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if active_idx + 1 < len(group):
                     w_end = max(active_w.end, group[active_idx + 1].start)
                 else:
-                    w_end = active_w.end + 0.05
+                    w_end = min(active_w.end + 0.05, w_start + 1.2)
                     if next_group_start is not None:
                         w_end = min(w_end, max(w_start + 0.06, next_group_start - 0.01))
                 if w_end <= w_start:
@@ -85,11 +91,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
                 parts: list[str] = []
                 for j, tok in enumerate(group):
-                    clean_tok = _esc_ass(tok.word.upper())
+                    raw_tok = tok.word.upper() if preset.uppercase_captions else tok.word
+                    clean_tok = _esc_ass(raw_tok)
                     if j == active_idx:
+                        pop = preset.active_pop_scale
                         parts.append(
-                            f"{{\\c{preset.highlight_color_ass}\\fscx114\\fscy114}}{clean_tok}"
-                            f"{{\\c{preset.primary_color_ass}\\fscx100\\fscy100}}"
+                            f"{{\\b1\\c{preset.highlight_color_ass}\\fscx{pop}\\fscy{pop}}}{clean_tok}"
+                            f"{{\\b{1 if preset.bold_base else 0}\\c{preset.primary_color_ass}\\fscx100\\fscy100}}"
                         )
                     else:
                         parts.append(clean_tok)

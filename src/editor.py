@@ -8,8 +8,8 @@ from typing import Optional
 
 from src.analyzer import ViralClip
 from src.captions import generate_ass_subtitles
-from src.config import ASPECT_RATIOS, EditingPreset, Settings
-from src.face_tracker import render_tracked_crop
+from src.config import ASPECT_RATIOS, EDITING_PRESETS, EditingPreset, Settings, parse_caption_mode
+from src.face_tracker import render_card_layout, render_tracked_crop
 from src.transcriber import (
     TranscriptResult,
     get_clip_caption_words,
@@ -174,6 +174,7 @@ def _apply_overlays_and_finalize(
         )
 
     bg_track = _find_optional_bg_music(settings) if preset.bg_music_volume > 0 else None
+    af_voice = "loudnorm=I=-14:TP=-1.5:LRA=11" if preset.enable_loudnorm else ""
 
     if bg_track is not None:
         fc_parts: list[str] = []
@@ -181,9 +182,13 @@ def _apply_overlays_and_finalize(
         if filters:
             fc_parts.append(f"[0:v]{','.join(filters)}[vout]")
             v_map = "[vout]"
+        voice_src = "[0:a]"
+        if af_voice:
+            fc_parts.append(f"[0:a]{af_voice}[va]")
+            voice_src = "[va]"
         fc_parts.append(
             f"[1:a]volume={preset.bg_music_volume:.3f}[bgm];"
-            f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+            f"{voice_src}[bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
         )
         _run_ffmpeg(
             [
@@ -225,6 +230,8 @@ def _apply_overlays_and_finalize(
         cmd = ["-i", str(input_clip)]
         if filters:
             cmd.extend(["-vf", ",".join(filters)])
+        if af_voice:
+            cmd.extend(["-af", af_voice])
         cmd.extend(
             [
                 "-c:v",
@@ -291,7 +298,12 @@ def render_short_clip(
     settings: Settings,
 ) -> Path:
     """End-to-end rendering of a single ViralClip."""
-    preset = settings.get_preset()
+    caption_lang, caption_style = parse_caption_mode(caption_mode)
+    if caption_style == "minimal":
+        preset = EDITING_PRESETS["minimal_light" if aspect_ratio == "9x16_cards" else "minimal_dark"]
+    else:
+        preset = settings.get_preset()
+
     spec = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9x16_crop"])
 
     clip_work = out_dir / f"tmp_clip_{clip.index:02d}"
@@ -304,19 +316,28 @@ def render_short_clip(
     # 1. Cut raw segment first (so face tracking & Whisper only touch ~45s)
     _cut_raw_segment(source_video, raw_cut, clip.start_sec, clip.duration)
 
-    # 2. Aspect ratio + optional face tracking
-    use_tracking = face_tracking in ("single", "split") and aspect_ratio in ("9x16_crop", "4x5", "1x1")
-    if use_tracking:
+    # 2. Aspect ratio + optional face tracking / Light Cards layout
+    if aspect_ratio == "9x16_cards":
+        render_card_layout(raw_cut, reframed, spec.width, spec.height, face_tracking)
+    elif face_tracking in ("single", "split") and aspect_ratio in ("9x16_crop", "4x5", "1x1"):
         render_tracked_crop(raw_cut, reframed, spec.width, spec.height, face_tracking)
     else:
         _apply_ffmpeg_aspect(raw_cut, reframed, aspect_ratio, spec.width, spec.height)
 
-    # 3. Captions + Hook Banner + Final Export
+    # 3. Captions + Final Export
     ass_path: Optional[Path] = None
-    if caption_mode != "off":
+    if caption_lang != "off":
         words, segs = get_clip_caption_words(raw_cut, clip.start_sec, clip.end_sec, transcript, settings)
-        if caption_mode == "hinglish":
+        if caption_lang == "hinglish":
             words, segs = maybe_transliterate_to_hinglish(words, segs, settings)
+
+        if face_tracking == "split" and aspect_ratio in ("9x16_cards", "9x16_crop", "4x5", "1x1"):
+            align, margin_v = 5, 0  # Exact center divider line between top & bottom speakers
+        elif aspect_ratio == "9x16_cards":
+            align, margin_v = 2, 400
+        else:
+            align, margin_v = 2, None
+
         ass_path = generate_ass_subtitles(
             clip_work / "captions.ass",
             spec.width,
@@ -325,6 +346,8 @@ def render_short_clip(
             segs,
             clip.hook_overlay,
             preset,
+            alignment=align,
+            margin_v_override=margin_v,
         )
 
     _apply_overlays_and_finalize(reframed, final_mp4, ass_path, preset, settings)
