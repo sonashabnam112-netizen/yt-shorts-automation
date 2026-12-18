@@ -148,6 +148,7 @@ def _analyze_split_timeline(
     mp_face = mp.solutions.face_detection
     prev_small_gray: Optional[np.ndarray] = None
     cur_state: dict = {"mode": "single", "cx": 0.5, "cy": 0.45}
+    has_first_detection = False
     non_split_streak = 0
 
     with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.55) as detector:
@@ -185,6 +186,7 @@ def _analyze_split_timeline(
                         and pts[1][2] >= pts[0][2] * 0.25
                     )
                     if has_two_real_faces:
+                        has_first_detection = True
                         non_split_streak = 0
                         two = sorted(pts[:2], key=lambda p: p[0])
                         target = {
@@ -207,7 +209,10 @@ def _analyze_split_timeline(
                     else:
                         non_split_streak += 1
                         cx, cy, _ = pts[0]
-                        if cur_state["mode"] == "split" and not is_cut and non_split_streak < 3:
+                        if not has_first_detection:
+                            has_first_detection = True
+                            cur_state = {"mode": "single", "cx": cx, "cy": cy}
+                        elif cur_state["mode"] == "split" and not is_cut and non_split_streak < 3:
                             # Hold split briefly if 1 face momentarily turns away without a camera cut
                             pass
                         elif cur_state["mode"] != "single" or is_cut or abs(cx - cur_state["cx"]) > SNAP_DISTANCE_THRESHOLD:

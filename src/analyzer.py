@@ -49,55 +49,91 @@ def _slugify(text: str, max_len: int = 36) -> str:
     return slug[:max_len].strip("_") or "viral_clip"
 
 
+_SENTENCE_END_CHARS = (".", "?", "!", "।")
+
+
 def _snap_timestamps(
     raw_start: float,
     raw_end: float,
     transcript: TranscriptResult,
     video_duration: float,
 ) -> tuple[float, float]:
-    """Snap AI timestamps to nearest sentence/word boundary so clips neither cut mid-word nor leak prior sentences."""
+    """Snap AI timestamps to sentence boundaries so clips never begin mid-sentence or cut off mid-thought."""
     segs = transcript.segments
     if not segs:
         return max(0.0, raw_start), min(video_duration, raw_end)
 
+    # 1. Resolve start at segment level first (segments carry true punctuation; word tokens often omit it)
+    start_seg_cands = [i for i, s in enumerate(segs) if abs(s.start - raw_start) <= 4.5]
+    if start_seg_cands:
+        sent_seg_cands = [
+            i
+            for i in start_seg_cands
+            if i == 0
+            or segs[i - 1].text.rstrip().endswith(_SENTENCE_END_CHARS)
+            or (segs[i].start - segs[i - 1].end) >= 0.75
+        ]
+        best_s_idx = min(sent_seg_cands or start_seg_cands, key=lambda i: abs(segs[i].start - raw_start))
+        # Walk back up to 2 short segments if the segment before wasn't a completed sentence
+        back_steps = 0
+        while (
+            best_s_idx > 0
+            and back_steps < 2
+            and not segs[best_s_idx - 1].text.rstrip().endswith(_SENTENCE_END_CHARS)
+            and (segs[best_s_idx].start - segs[best_s_idx - 1].end) < 0.75
+            and (segs[best_s_idx].start - segs[best_s_idx - 1].start) <= 6.0
+        ):
+            best_s_idx -= 1
+            back_steps += 1
+        target_start = segs[best_s_idx].start
+    else:
+        target_start = raw_start
+
+    # 2. Resolve end at segment level, preferring completed punctuation
+    end_seg_cands = [i for i, s in enumerate(segs) if abs(s.end - raw_end) <= 4.5]
+    if end_seg_cands:
+        sent_end_cands = [i for i in end_seg_cands if segs[i].text.rstrip().endswith(_SENTENCE_END_CHARS)]
+        best_e_idx = min(sent_end_cands or end_seg_cands, key=lambda i: abs(segs[i].end - raw_end))
+        if (
+            not segs[best_e_idx].text.rstrip().endswith(_SENTENCE_END_CHARS)
+            and best_e_idx + 1 < len(segs)
+            and (segs[best_e_idx + 1].end - segs[best_e_idx].end) <= 4.5
+        ):
+            best_e_idx += 1
+        target_end = segs[best_e_idx].end
+    else:
+        target_end = raw_end
+
+    # 3. Refine sub-second padding via word timestamps (true punctuation / real >=0.75s pause only)
     all_words = [w for s in segs for w in s.words]
     if all_words:
-        # Prefer words right after sentence-ending punctuation near raw_start
-        candidates = [w for w in all_words if abs(w.start - raw_start) <= 3.0]
+        candidates = [w for w in all_words if abs(w.start - target_start) <= 2.5]
         if candidates:
             sentence_starts = [
                 candidates[i]
                 for i in range(1, len(candidates))
-                if candidates[i - 1].word.rstrip().endswith((".", "?", "!"))
-                or (candidates[i].start - candidates[i - 1].end) >= 0.25
+                if candidates[i - 1].word.rstrip().endswith(_SENTENCE_END_CHARS)
+                or (candidates[i].start - candidates[i - 1].end) >= 0.75
             ]
             pool = sentence_starts or candidates
-            best_w = min(pool, key=lambda w: abs(w.start - raw_start))
+            best_w = min(pool, key=lambda w: abs(w.start - target_start))
             idx_w = all_words.index(best_w)
             prev_end = all_words[idx_w - 1].end if idx_w > 0 else 0.0
             snapped_start = max(prev_end + 0.02, best_w.start - 0.18)
         else:
-            snapped_start = max(0.0, raw_start - 0.18)
+            snapped_start = max(0.0, target_start - 0.18)
 
-        end_cands = [w for w in all_words if abs(w.end - raw_end) <= 3.0]
+        end_cands = [w for w in all_words if abs(w.end - target_end) <= 2.5]
         if end_cands:
-            sentence_ends = [w for w in end_cands if w.word.rstrip().endswith((".", "?", "!"))]
+            sentence_ends = [w for w in end_cands if w.word.rstrip().endswith(_SENTENCE_END_CHARS)]
             pool_e = sentence_ends or end_cands
-            best_e = min(pool_e, key=lambda w: abs(w.end - raw_end))
+            best_e = min(pool_e, key=lambda w: abs(w.end - target_end))
             snapped_end = min(video_duration, best_e.end + 0.25)
         else:
-            snapped_end = min(video_duration, raw_end + 0.25)
+            snapped_end = min(video_duration, target_end + 0.25)
         return max(0.0, snapped_start), min(video_duration, snapped_end)
 
-    best_start = min(segs, key=lambda s: abs(s.start - raw_start))
-    snapped_start = best_start.start if abs(best_start.start - raw_start) <= 3.5 else raw_start
-
-    best_end = min(segs, key=lambda s: abs(s.end - raw_end))
-    snapped_end = best_end.end if abs(best_end.end - raw_end) <= 3.5 else raw_end
-
-    snapped_start = max(0.0, snapped_start - 0.25)
-    snapped_end = min(video_duration, snapped_end + 0.30)
-    return snapped_start, snapped_end
+    return max(0.0, target_start - 0.22), min(video_duration, target_end + 0.30)
 
 
 def _remove_overlaps(clips: list[ViralClip]) -> list[ViralClip]:

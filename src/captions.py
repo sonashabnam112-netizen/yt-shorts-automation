@@ -116,7 +116,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if active_idx + 1 < len(group):
                     w_end = max(active_w.end, group[active_idx + 1].start)
                 else:
-                    w_end = min(active_w.end + 0.05, w_start + 1.2)
+                    # Keep the last spoken phrase visible across brief speaker pauses (no blank box flash)
+                    hold_cap = 1.45 if pos_y_for_time else 0.75
+                    w_end = min(active_w.end + hold_cap, w_start + hold_cap + 0.8)
                     if next_group_start is not None:
                         w_end = min(w_end, max(w_start + 0.06, next_group_start - 0.01))
                 if w_end <= w_start:
@@ -146,7 +148,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 continue
             seg_end = seg.end
             if idx_s + 1 < len(segments):
-                seg_end = min(seg_end, max(seg.start + 0.1, segments[idx_s + 1].start - 0.01))
+                next_s = segments[idx_s + 1].start
+                if pos_y_for_time and (next_s - seg.end) <= 1.45:
+                    seg_end = max(seg.start + 0.1, next_s - 0.01)
+                else:
+                    seg_end = min(seg_end, max(seg.start + 0.1, next_s - 0.01))
             wrapped_lines = textwrap.wrap(seg.text.strip(), width=28)[:2]
             wrapped = "\\N".join(_esc_ass(line) for line in wrapped_lines)
             pos_tag = f"{{\\an5\\pos({width // 2},{pos_y_for_time((seg.start + seg_end) / 2.0)})}}" if pos_y_for_time else ""
