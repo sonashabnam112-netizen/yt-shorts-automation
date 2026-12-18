@@ -34,10 +34,32 @@ ASPECT_RATIOS: dict[str, AspectSpec] = {
 VISUAL_STYLES: dict[str, str] = {
     "crop": "Full Screen Crop",
     "blur": "Blur Background",
-    "cards": "Light Cards",
+    "cards": "Warm Editorial Cards",
     "glass": "Glass Clean",
     "glass_ui": "Glass + Player Bar",
     "collage": "Paper Collage",
+    "retro_os": "Retro OS Grid",
+    "debate_glow": "Debate Glow",
+    "tilted_bento": "Tilted Bento",
+    "reaction_pip": "Reaction PiP",
+    "neon_seam": "Neon Seam Pill",
+    "matte_square": "Matte Square",
+    "cinema_shutter": "Cinema Shutter",
+    "white_cutout": "White Cutout Card",
+    "hook_bar": "Dark Hook Bar",
+}
+
+CAPTION_STYLES: dict[str, str] = {
+    "hormozi": "Hormozi Bold",
+    "neon_green": "Neon Green Glow",
+    "gold_tier": "Gold 2-Tier Glow",
+    "red_script": "Red Script Kinetic",
+    "gold_italic": "Gold + Italic Kinetic",
+    "red_callout": "Red Callout + Micro",
+    "burgundy_box": "Burgundy Box",
+    "clean_doc": "Clean Doc Fade",
+    "minimal": "Clean Minimal",
+    "off": "Off",
 }
 
 
@@ -133,7 +155,7 @@ EDITING_PRESETS: dict[str, EditingPreset] = {
         font_name="Noto Sans",
         font_size=50,
         primary_color_ass="&H00271811&",    # Dark Slate (#111827 in BGR)
-        highlight_color_ass="&H00EB6325&",  # Royal Blue (#2563EB in BGR)
+        highlight_color_ass="&H00325AC8&",  # Warm Terracotta Accent (#C85A32 in BGR)
         outline_color_ass="&H00FFFFFF&",
         outline_width=0,
         shadow_depth=0,
@@ -144,7 +166,7 @@ EDITING_PRESETS: dict[str, EditingPreset] = {
         bg_music_volume=0.0,
         watermark_text="",
         uppercase_captions=False,
-        active_pop_scale=100,
+        active_pop_scale=102,
         bold_base=False,
         enable_loudnorm=True,
     ),
@@ -212,17 +234,22 @@ EDITING_PRESETS: dict[str, EditingPreset] = {
 
 
 def parse_caption_mode(caption_mode: str) -> tuple[str, str]:
-    """Return (language, style) from caption_mode string."""
-    mode = (caption_mode or "english").strip().lower()
-    if mode == "off":
+    """Return (language, caption_style) from encoded strings like 'english:red_script' or legacy values."""
+    raw = (caption_mode or "english:hormozi").strip().lower()
+    if raw == "off" or raw.endswith(":off"):
         return "off", "off"
-    if mode.endswith("_minimal"):
-        lang = mode.removesuffix("_minimal")
-        return lang, "minimal"
-    if mode.endswith("_hormozi"):
-        lang = mode.removesuffix("_hormozi")
-        return lang, "hormozi"
-    return mode, "hormozi"
+    if ":" in raw:
+        lang, st = raw.split(":", 1)
+        lang = lang.strip() or "english"
+        st = st.strip() or "hormozi"
+        if st == "minimal":
+            st = "clean_doc"
+        return lang, (st if st in CAPTION_STYLES else "hormozi")
+    if raw.endswith("_minimal"):
+        return raw.removesuffix("_minimal"), "clean_doc"
+    if raw.endswith("_hormozi"):
+        return raw.removesuffix("_hormozi"), "hormozi"
+    return raw, "hormozi"
 
 
 @dataclass
@@ -246,6 +273,8 @@ class Settings:
     min_clip_sec: int
     max_clip_sec: int
     editing_preset: str
+    test_run: bool
+    kinetic_extras: bool
 
     work_dir: Path
     assets_dir: Path
@@ -255,6 +284,8 @@ class Settings:
         root = Path(__file__).resolve().parent.parent
         work_dir = Path(os.getenv("WORK_DIR", root / "work"))
         work_dir.mkdir(parents=True, exist_ok=True)
+        run_mode = os.getenv("INPUT_RUN_MODE", os.getenv("RUN_MODE", "full")).strip().lower()
+        k_extras = os.getenv("INPUT_KINETIC_EXTRAS", os.getenv("KINETIC_EXTRAS", "on")).strip().lower()
         return cls(
             gdrive_client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
             gdrive_client_secret=os.environ["GDRIVE_CLIENT_SECRET"].strip(),
@@ -272,6 +303,8 @@ class Settings:
             min_clip_sec=int(os.getenv("MIN_CLIP_SEC", "25")),
             max_clip_sec=int(os.getenv("MAX_CLIP_SEC", "70")),
             editing_preset=os.getenv("EDITING_PRESET", "hormozi_default").strip(),
+            test_run=(run_mode == "test"),
+            kinetic_extras=(k_extras not in ("off", "false", "0", "no")),
             work_dir=work_dir,
             assets_dir=root / "assets",
         )

@@ -1,13 +1,23 @@
-"""ASS subtitle generator: Hormozi word-by-word pop captions, phrase fallback, and top hook banner."""
+"""ASS subtitle & Kinetic Typography generator supporting 8 viral caption engines."""
 
 from __future__ import annotations
 
+import re
 import textwrap
 from pathlib import Path
 from typing import Callable, Optional
 
 from src.config import EditingPreset
 from src.transcriber import TranscriptSegment, WordTimestamp
+
+_STOPWORDS = {
+    "the", "and", "for", "that", "this", "with", "from", "you", "your", "are", "was",
+    "were", "have", "has", "had", "not", "but", "what", "when", "where", "how", "why",
+    "who", "can", "will", "just", "like", "then", "than", "into", "about", "there",
+    "they", "them", "their", "our", "out", "all", "one", "hai", "hain", "tha", "the",
+    "aur", "par", "mein", "se", "ko", "ki", "ka", "ke", "bhi", "toh", "woh", "yeh",
+    "kya", "agar", "jab", "tab", "nahi",
+}
 
 
 def _ass_time(sec: float) -> str:
@@ -32,6 +42,45 @@ def _fmt_mmss(sec: int) -> str:
     return f"{m}:{s:02d}"
 
 
+def _is_power_tok(word_str: str, power_set: set[str], fallback_longest: bool = False, cur_is_longest: bool = False) -> bool:
+    clean = re.sub(r"[^a-zA-Z0-9%$]", "", word_str).lower()
+    if not clean:
+        return False
+    if clean in power_set:
+        return True
+    if any(ch.isdigit() or ch in ("%", "$", "₹") for ch in word_str):
+        return True
+    if clean not in _STOPWORDS and len(clean) >= 7:
+        return True
+    return fallback_longest and cur_is_longest and clean not in _STOPWORDS
+
+
+def _iter_word_events(
+    words: list[WordTimestamp],
+    grp_size: int,
+    hold_cap: float,
+):
+    """Yield (group_idx, group, active_idx, w_start, w_end) with smooth pause holding."""
+    prev_end = 0.0
+    g_num = 0
+    for i in range(0, len(words), grp_size):
+        group = words[i : i + grp_size]
+        next_group_start = words[i + grp_size].start if (i + grp_size) < len(words) else None
+        for active_idx, active_w in enumerate(group):
+            w_start = max(prev_end, active_w.start)
+            if active_idx + 1 < len(group):
+                w_end = max(active_w.end, group[active_idx + 1].start)
+            else:
+                w_end = min(active_w.end + hold_cap, w_start + hold_cap + 0.8)
+                if next_group_start is not None:
+                    w_end = min(w_end, max(w_start + 0.06, next_group_start - 0.01))
+            if w_end <= w_start:
+                w_end = w_start + 0.08
+            prev_end = w_end
+            yield g_num, group, active_idx, w_start, w_end
+        g_num += 1
+
+
 def generate_ass_subtitles(
     out_ass_path: Path,
     width: int,
@@ -40,9 +89,13 @@ def generate_ass_subtitles(
     segments: list[TranscriptSegment],
     hook_text: str,
     preset: EditingPreset,
+    caption_style: str = "hormozi",
     alignment: int = 2,
     margin_v_override: Optional[int] = None,
     pos_y_for_time: Optional[Callable[[float], int]] = None,
+    pos_x_override: Optional[int] = None,
+    power_words: Optional[list[str]] = None,
+    callout_pairs: Optional[list[str]] = None,
     glass_header: str = "",
     glass_duration_sec: float = 0.0,
     glass_hdr_pos: tuple[int, int] = (562, 162),
@@ -50,14 +103,28 @@ def generate_ass_subtitles(
     collage_header: str = "",
     collage_duration_sec: float = 0.0,
     collage_hdr_pos: tuple[int, int] = (540, 180),
+    top_hook_hdr: str = "",
+    top_hook_duration: float = 0.0,
+    top_hook_pos: tuple[int, int] = (540, 180),
+    top_hook_accent_ass: str = "&H004CC8FF&",
+    footer_note: str = "",
+    footer_duration: float = 0.0,
+    footer_pos: tuple[int, int] = (540, 1760),
+    outro_quote: str = "",
+    outro_total_sec: float = 0.0,
 ) -> Path:
     scale_factor = width / 1080.0
-    cap_font_size = max(34, int(round(preset.font_size * scale_factor)))
-    collage_hdr_size = max(46, int(round(82 * (height / 1920.0) if height >= width else 64 * scale_factor)))
+    v_scale = height / 1920.0
+    cap_font_size = max(32, int(round(preset.font_size * scale_factor)))
+    script_big_size = max(44, int(round(cap_font_size * 1.55)))
+    gold_big_size = max(42, int(round(cap_font_size * 1.42)))
+    callout_size = max(48, int(round(82 * scale_factor)))
+    collage_hdr_size = max(46, int(round(82 * v_scale if height >= width else 64 * scale_factor)))
+    top_hook_size = max(28, int(round(42 * scale_factor)))
     base_margin = preset.caption_margin_v if margin_v_override is None else margin_v_override
-    cap_margin_v = 0 if alignment == 5 else max(60, int(round(base_margin * (height / 1920.0))))
+    cap_margin_v = 0 if alignment == 5 else max(60, int(round(base_margin * v_scale)))
     hook_font_size = max(32, int(round(52 * scale_factor)))
-    hook_margin_v = max(70, int(round(160 * (height / 1920.0))))
+    hook_margin_v = max(70, int(round(160 * v_scale)))
     bold_flag = -1 if preset.bold_base else 0
     back_colour = "&H00000000&" if preset.outline_width == 0 and preset.shadow_depth == 0 else "&H80000000&"
 
@@ -74,6 +141,13 @@ Style: Caption,{preset.font_name},{cap_font_size},{preset.primary_color_ass},&H0
 Style: Hook,{preset.font_name},{hook_font_size},&H00000000,&H000000FF,&H0000FFFF,&H0000FFFF,-1,0,0,0,100,100,0,0,3,18,0,8,70,70,{hook_margin_v},1
 Style: GlassUI,Noto Sans,29,&H00F8F8FA&,&H000000FF,&H00000000&,&H00000000&,-1,0,0,0,100,100,1.2,0,1,0,0,5,10,10,0,1
 Style: CollageHdr,DejaVu Sans,{collage_hdr_size},&H00161414&,&H000000FF,&H00E6F0F4&,&H00000000&,-1,0,0,0,86,100,2.0,0,1,0,0,5,30,30,0,1
+Style: TopHookBar,Montserrat,{top_hook_size},&H00FFFFFF&,&H000000FF,&H00000000&,&H00000000&,-1,0,0,0,100,100,0.6,0,1,2,1,5,40,40,0,1
+Style: WhiteStripHdr,Montserrat,{max(28, int(round(40 * scale_factor)))},&H00141416&,&H000000FF,&H00FFFFFF&,&H00000000&,-1,0,0,0,100,100,0,0,1,0,0,5,40,40,0,1
+Style: FooterNote,Noto Sans,{max(20, int(round(26 * scale_factor)))},&H44FFFFFF&,&H000000FF,&H00000000&,&H00000000&,0,0,0,0,100,100,0.5,0,1,0,0,5,30,30,0,1
+Style: BurgundyBox,Montserrat,{max(30, int(round(cap_font_size * 0.92)))},&H00FFFFFF&,&H000000FF,&H0014145C&,&H0014145C&,-1,0,0,0,100,100,0,0,3,14,0,5,40,40,0,1
+Style: RedCallout,Montserrat,{callout_size},&H002A28E5&,&H000000FF,&H00101040&,&H00000000&,-1,0,0,0,94,100,-1.0,0,1,2,2,5,40,40,0,1
+Style: CleanDoc,Noto Sans,{max(28, int(round(46 * scale_factor)))},&H00FFFFFF&,&H000000FF,&H00000000&,&H00000000&,0,0,0,0,100,100,-0.5,0,1,0,3,5,60,60,0,1
+Style: OutroQuote,Playfair Display,{max(30, int(round(52 * scale_factor)))},&H00FFFFFF&,&H000000FF,&H00000000&,&H00000000&,0,-1,0,0,100,100,0.5,0,1,0,0,5,60,60,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -90,16 +164,38 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(collage_duration_sec)},CollageHdr,,0,0,0,,{{\\an5\\pos({chx},{chy})}}{_esc_ass(clean_col_hdr)}"
         )
 
+    if top_hook_duration > 0.0 and top_hook_hdr.strip():
+        thx, thy = top_hook_pos
+        hdr_words = top_hook_hdr.strip().upper().split()[:6]
+        mid_hi = len(hdr_words) // 2 if len(hdr_words) >= 3 else max(0, len(hdr_words) - 1)
+        rendered_hdr = " ".join(
+            f"{{\\c{top_hook_accent_ass}}}{_esc_ass(w)}{{\\c&H00FFFFFF&}}" if i == mid_hi else _esc_ass(w)
+            for i, w in enumerate(hdr_words)
+        )
+        events.append(
+            f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(top_hook_duration)},TopHookBar,,0,0,0,,{{\\an5\\pos({thx},{thy})}}{rendered_hdr}"
+        )
+
+    if footer_duration > 0.0 and footer_note.strip():
+        fx, fy = footer_pos
+        events.append(
+            f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(footer_duration)},FooterNote,,0,0,0,,{{\\an5\\pos({fx},{fy})}}{_esc_ass(footer_note.strip())}"
+        )
+
+    if outro_total_sec > 2.2 and outro_quote.strip():
+        q_txt = _esc_ass(textwrap.shorten(outro_quote.strip(), width=44, placeholder=""))
+        t0 = max(0.0, outro_total_sec - 1.35)
+        events.append(
+            f"Dialogue: 4,{_ass_time(t0)},{_ass_time(outro_total_sec)},OutroQuote,,0,0,0,,{{\\an5\\pos({width // 2},{height // 2})\\fad(300,150)}}{q_txt}"
+        )
+
     if glass_duration_sec > 0.0:
         hx, hy = glass_hdr_pos
         tx, ty = glass_timer_pos
         if glass_header.strip():
-            clean_hdr = textwrap.shorten(glass_header.strip().upper(), width=28, placeholder="")
-            if not clean_hdr:
-                clean_hdr = glass_header.strip().upper()[:28]
-            short_hdr = _esc_ass(clean_hdr)
+            clean_hdr = textwrap.shorten(glass_header.strip().upper(), width=28, placeholder="") or glass_header.strip().upper()[:28]
             events.append(
-                f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(glass_duration_sec)},GlassUI,,0,0,0,,{{\\an5\\pos({hx},{hy})}}{short_hdr}"
+                f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(glass_duration_sec)},GlassUI,,0,0,0,,{{\\an5\\pos({hx},{hy})}}{_esc_ass(clean_hdr)}"
             )
         total_i = max(1, int(round(glass_duration_sec)))
         total_lbl = _fmt_mmss(total_i)
@@ -120,26 +216,167 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             f"Dialogue: 2,{_ass_time(0.0)},{_ass_time(preset.hook_duration_sec)},Hook,,0,0,0,,{wrapped_hook}"
         )
 
+    power_set = {re.sub(r"[^a-zA-Z0-9%$]", "", pw).lower() for pw in (power_words or []) if pw.strip()}
+    cx_default = pos_x_override if pos_x_override is not None else (width // 2)
+    cy_default = int(height * 0.72)
+    hold_cap = 1.45 if pos_y_for_time else 0.85
+
+    def _xy(t_mid: float) -> tuple[int, int]:
+        y_val = pos_y_for_time(t_mid) if pos_y_for_time else cy_default
+        return cx_default, y_val
+
+    if caption_style == "off":
+        out_ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+        return out_ass_path
+
     if words:
         grp_size = max(1, preset.words_per_caption_group)
-        prev_end = 0.0
-        for i in range(0, len(words), grp_size):
-            group = words[i : i + grp_size]
-            next_group_start = words[i + grp_size].start if (i + grp_size) < len(words) else None
-            for active_idx, active_w in enumerate(group):
-                w_start = max(prev_end, active_w.start)
-                if active_idx + 1 < len(group):
-                    w_end = max(active_w.end, group[active_idx + 1].start)
-                else:
-                    # Keep the last spoken phrase visible across brief speaker pauses (no blank box flash)
-                    hold_cap = 1.45 if pos_y_for_time else 0.75
-                    w_end = min(active_w.end + hold_cap, w_start + hold_cap + 0.8)
-                    if next_group_start is not None:
-                        w_end = min(w_end, max(w_start + 0.06, next_group_start - 0.01))
-                if w_end <= w_start:
-                    w_end = w_start + 0.08
-                prev_end = w_end
+        if caption_style in ("red_script", "gold_italic"):
+            grp_size = 4
+        elif caption_style == "gold_tier":
+            grp_size = 5
+        elif caption_style == "clean_doc":
+            grp_size = 3
 
+        # 1. Neon Green Glow / Gold 2-Tier / Red Script & Gold Italic Kinetic / Red Callout / Burgundy Box / Clean Doc / Hormozi
+        if caption_style == "neon_green":
+            glow_ass = "&H0055FF33&"
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, grp_size, hold_cap):
+                x, y = _xy((w_start + w_end) / 2.0)
+                fg_parts, gl_parts = [], []
+                for j, tok in enumerate(group):
+                    w_txt = _esc_ass(tok.word.upper())
+                    if j == active_idx:
+                        fg_parts.append(f"{{\\b1\\c{glow_ass}\\fscx108\\fscy108}}{w_txt}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}")
+                    else:
+                        fg_parts.append(w_txt)
+                    gl_parts.append(w_txt)
+                events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\c{glow_ass}\\3c{glow_ass}\\bord6\\blur8\\shad0\\alpha&H68&}}{' '.join(gl_parts)}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\bord0\\shad0}}{' '.join(fg_parts)}")
+
+        elif caption_style == "gold_tier":
+            gold_ass = "&H0050D4FF&"
+            gold_glow = "&H002090D8&"
+            lx = int(round(width * 0.12)) if pos_x_override is None else max(40, pos_x_override - int(width * 0.25))
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, grp_size, hold_cap):
+                _, y = _xy((w_start + w_end) / 2.0)
+                split_pt = max(1, min(len(group) - 1, len(group) // 2))
+                top_toks = group[:split_pt]
+                bot_toks = group[split_pt:]
+                top_str = " ".join(
+                    f"{{\\alpha&H00&\\c&H00FFFFFF&}}{_esc_ass(t.word.upper())}"
+                    if i <= active_idx
+                    else f"{{\\alpha&H75&\\c&H00E0E0E0&}}{_esc_ass(t.word.upper())}"
+                    for i, t in enumerate(top_toks)
+                )
+                bot_fg = " ".join(
+                    f"{{\\alpha&H00&\\c{gold_ass}}}{_esc_ass(t.word.upper())}"
+                    if (split_pt + i) <= active_idx
+                    else f"{{\\alpha&H85&\\c{gold_ass}}}{_esc_ass(t.word.upper())}"
+                    for i, t in enumerate(bot_toks)
+                )
+                bot_plain = " ".join(_esc_ass(t.word.upper()) for t in bot_toks)
+                y_top = y - int(round(cap_font_size * 0.72))
+                y_bot = y + int(round(cap_font_size * 0.45))
+                events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an4\\pos({lx},{y_bot})\\fs{gold_big_size}\\c{gold_glow}\\3c{gold_glow}\\bord6\\blur9\\shad0\\alpha&H72&}}{bot_plain}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an4\\pos({lx},{y_top})\\fs{max(26, int(cap_font_size * 0.70))}\\bord0\\shad0}}{top_str}")
+                events.append(f"Dialogue: 2,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an4\\pos({lx},{y_bot})\\fs{gold_big_size}\\bord0\\shad1}}{bot_fg}")
+
+        elif caption_style in ("red_script", "gold_italic"):
+            is_red = caption_style == "red_script"
+            hero_font = "Dancing Script" if is_red else "Playfair Display"
+            hero_italic = "\\i1" if not is_red else ""
+            hero_col = "&H00322EE8&" if is_red else "&H0048C8FF&"
+            glow_col = "&H002018B8&" if is_red else "&H001888D0&"
+            for g_num, group, active_idx, w_start, w_end in _iter_word_events(words, grp_size, hold_cap):
+                _, y = _xy((w_start + w_end) / 2.0)
+                # Alternating dynamic kinetic anchor offsets (left / center / right)
+                shift_x = 0 if pos_x_override is not None else (-int(width * 0.08) if g_num % 3 == 1 else (int(width * 0.08) if g_num % 3 == 2 else 0))
+                kx = cx_default + shift_x
+                longest_len = max((len(t.word) for t in group), default=0)
+                lines_out: list[str] = []
+                # Cumulative reveal up to active_idx so earlier words remain stacked cleanly on screen
+                visible = group[: active_idx + 1]
+                for idx_v, tok in enumerate(visible):
+                    is_pw = _is_power_tok(tok.word, power_set, True, len(tok.word) == longest_len)
+                    clean_w = _esc_ass(tok.word.lower() if (is_pw and is_red) else (tok.word.upper() if is_pw else tok.word))
+                    pop_tag = "\\fscx132\\fscy132\\t(0,120,\\fscx100\\fscy100)" if idx_v == active_idx else ""
+                    if is_pw:
+                        lines_out.append(
+                            f"{{\\fn{hero_font}{hero_italic}\\b1\\fs{script_big_size}\\c{hero_col}\\3c{glow_col}\\bord1\\blur2\\shad2{pop_tag}}}{clean_w}"
+                            f"{{\\fn{preset.font_name}\\i0\\fs{cap_font_size}\\c&H00FFFFFF&\\bord{preset.outline_width}\\blur0}}"
+                        )
+                    else:
+                        lines_out.append(f"{{\\b1\\c&H00FFFFFF&{pop_tag}}}{clean_w}")
+                # Split cleanly onto 2 poster lines once > 2 words visible
+                if len(lines_out) >= 3:
+                    mid_br = 2 if len(lines_out) == 4 else 1
+                    txt_ass = " ".join(lines_out[:mid_br]) + "\\N" + " ".join(lines_out[mid_br:])
+                else:
+                    txt_ass = " ".join(lines_out)
+                events.append(
+                    f"Dialogue: 2,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({kx},{y})\\fad(45,25)}}{txt_ass}"
+                )
+
+        elif caption_style == "red_callout":
+            # Simultaneous Big Red Top Callout + Crisp White Chest Micro Captions
+            cy_chest = int(height * 0.74) if not pos_y_for_time else pos_y_for_time(0.0)
+            cy_top = int(height * 0.19)
+            c_list = callout_pairs or []
+            callout_idx = 0
+            for g_num, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap):
+                # Emit Red top callout once per group change (at active_idx == 0)
+                if active_idx == 0:
+                    g_end = min(group[-1].end + 0.65, words[min(len(words) - 1, (g_num + 1) * 3)].start if (g_num + 1) * 3 < len(words) else group[-1].end + 0.8)
+                    phrase_txt = " ".join(t.word for t in group)
+                    num_m = re.search(r"\b(?:not\s+)?\d+\s*\w*", phrase_txt, re.I)
+                    if num_m:
+                        call_txt = num_m.group(0).upper()
+                    elif c_list:
+                        call_txt = c_list[callout_idx % len(c_list)]
+                        callout_idx += 1
+                    else:
+                        pw_hits = [t.word.upper() for t in group if _is_power_tok(t.word, power_set)]
+                        call_txt = " ".join(pw_hits[:2]) if pw_hits else " ".join(t.word.upper() for t in group[:2])
+                    events.append(
+                        f"Dialogue: 2,{_ass_time(w_start)},{_ass_time(max(w_end, g_end))},RedCallout,,0,0,0,,{{\\an5\\pos({cx_default},{cy_top})\\fscx124\\fscy124\\t(0,110,\\fscx100\\fscy100)}}{_esc_ass(call_txt)}"
+                    )
+                micro = " ".join(
+                    f"{{\\c&H00FFFFFF&\\b1}}{_esc_ass(t.word.upper())}" if j == active_idx else f"{{\\c&H00B8B8BE&\\b1}}{_esc_ass(t.word.upper())}"
+                    for j, t in enumerate(group)
+                )
+                events.append(
+                    f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({cx_default},{cy_chest})\\fs{max(28, int(cap_font_size * 0.72))}\\bord2\\shad1}}{micro}"
+                )
+
+        elif caption_style == "burgundy_box":
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap):
+                x, y = _xy((w_start + w_end) / 2.0)
+                longest_len = max((len(t.word) for t in group), default=0)
+                plain_w = [t.word for i, t in enumerate(group) if not _is_power_tok(t.word, power_set, True, len(t.word) == longest_len)]
+                box_w = [t.word.upper() for i, t in enumerate(group) if _is_power_tok(t.word, power_set, True, len(t.word) == longest_len)]
+                if plain_w:
+                    events.append(
+                        f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y - int(cap_font_size * 0.52)})\\c{preset.primary_color_ass}\\bord0\\shad0}}{_esc_ass(' '.join(plain_w))}"
+                    )
+                if box_w:
+                    events.append(
+                        f"Dialogue: 2,{_ass_time(w_start)},{_ass_time(w_end)},BurgundyBox,,0,0,0,,{{\\an5\\pos({x},{y + int(cap_font_size * 0.45)})}}{_esc_ass(' '.join(box_w))}"
+                    )
+
+        elif caption_style == "clean_doc":
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, grp_size, hold_cap):
+                if active_idx != 0:
+                    continue
+                g_end = min(group[-1].end + hold_cap, w_start + 3.2)
+                x, y = _xy((w_start + g_end) / 2.0)
+                phrase = " ".join(_esc_ass(t.word) for t in group)
+                events.append(
+                    f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(max(w_end, g_end))},CleanDoc,,0,0,0,,{{\\an5\\pos({x},{y})\\fad(120,75)}}{phrase}"
+                )
+
+        else:  # "hormozi" & card defaults
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, grp_size, hold_cap):
                 parts: list[str] = []
                 for j, tok in enumerate(group):
                     raw_tok = tok.word.upper() if preset.uppercase_captions else tok.word
@@ -152,10 +389,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         )
                     else:
                         parts.append(clean_tok)
-                pos_tag = f"{{\\an5\\pos({width // 2},{pos_y_for_time((w_start + w_end) / 2.0)})}}" if pos_y_for_time else ""
+                pos_tag = f"{{\\an5\\pos({cx_default},{pos_y_for_time((w_start + w_end) / 2.0)})}}" if pos_y_for_time else ""
                 events.append(
                     f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{pos_tag}{' '.join(parts)}"
                 )
+
     elif segments:
         # Clean phrase-level fallback when only .srt timestamps are available
         for idx_s, seg in enumerate(segments):
@@ -170,7 +408,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     seg_end = min(seg_end, max(seg.start + 0.1, next_s - 0.01))
             wrapped_lines = textwrap.wrap(seg.text.strip(), width=28)[:2]
             wrapped = "\\N".join(_esc_ass(line) for line in wrapped_lines)
-            pos_tag = f"{{\\an5\\pos({width // 2},{pos_y_for_time((seg.start + seg_end) / 2.0)})}}" if pos_y_for_time else ""
+            x, y = _xy((seg.start + seg_end) / 2.0)
+            pos_tag = f"{{\\an5\\pos({x},{y})}}" if (pos_y_for_time or pos_x_override is not None) else ""
             events.append(
                 f"Dialogue: 1,{_ass_time(seg.start)},{_ass_time(seg_end)},Caption,,0,0,0,,{pos_tag}{wrapped}"
             )

@@ -18,13 +18,34 @@ AR_SHORT_CODE = {
     "16x9": "3",
 }
 FT_SHORT_CODE = {"single": "0", "split": "1", "off": "2", "fixed_split": "3"}
-ST_SHORT_CODE = {"crop": "0", "blur": "1", "cards": "2", "glass": "3", "glass_ui": "4", "collage": "5"}
-CAP_SHORT_CODE = {
-    "english": "0",
-    "hinglish": "1",
-    "off": "2",
-    "english_minimal": "3",
-    "hinglish_minimal": "4",
+ST_SHORT_CODE = {
+    "crop": "0",
+    "blur": "1",
+    "cards": "2",
+    "glass": "3",
+    "glass_ui": "4",
+    "collage": "5",
+    "retro_os": "6",
+    "debate_glow": "7",
+    "tilted_bento": "8",
+    "reaction_pip": "9",
+    "neon_seam": "a",
+    "matte_square": "b",
+    "cinema_shutter": "c",
+    "white_cutout": "d",
+    "hook_bar": "e",
+}
+CAP_LANG_CODE = {"english": "0", "hinglish": "1", "off": "2"}
+CAP_STYLE_CODE = {
+    "hormozi": "0",
+    "neon_green": "1",
+    "gold_tier": "2",
+    "red_script": "3",
+    "gold_italic": "4",
+    "red_callout": "5",
+    "burgundy_box": "6",
+    "clean_doc": "7",
+    "off": "8",
 }
 
 
@@ -119,12 +140,20 @@ class TelegramNotifier:
         caption_mode: str,
         chat_id: Optional[str] = None,
         visual_style: str = "crop",
+        kinetic_extras: bool = True,
+        test_run: bool = False,
     ) -> None:
+        from src.config import parse_caption_mode
+
         ar_c = AR_SHORT_CODE.get(aspect_ratio, "0")
         ft_c = FT_SHORT_CODE.get(face_tracking, "0")
         st_c = ST_SHORT_CODE.get(visual_style, "0")
-        cp_c = CAP_SHORT_CODE.get(caption_mode, "0")
-        cb_data = f"r|{ar_c}|{ft_c}|{st_c}|{cp_c}|{file_id}"
+        lang, c_style = parse_caption_mode(caption_mode)
+        lc = CAP_LANG_CODE.get(lang, "0")
+        sc = CAP_STYLE_CODE.get(c_style, "0")
+        kc = "1" if kinetic_extras else "0"
+        rc = "1" if test_run else "0"
+        cb_data = f"r|{ar_c}|{ft_c}|{st_c}|{lc}{sc}|{kc}{rc}|{file_id}"
         if len(cb_data.encode("utf-8")) > 64:
             cb_data = "act:refresh"
 

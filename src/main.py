@@ -54,10 +54,11 @@ def run_pipeline() -> None:
             meta = drive.get_file_metadata(file_id)
             file_name = meta["name"]
 
+        mode_tag = "⚡ <b>QUICK TEST RUN</b> (1 Short only, Drive untouched)" if settings.test_run else "⚙️ <b>Pipeline Started</b>"
         notifier.send_message(
-            f"⚙️ <b>Pipeline Started</b>\n"
+            f"{mode_tag}\n"
             f"🎬 Video: <code>{file_name}</code>\n"
-            f"📐 Aspect: <code>{aspect_ratio}</code> | 👤 Track: <code>{face_tracking}</code> | 🎨 Style: <code>{visual_style}</code> | 💬 Captions: <code>{caption_mode}</code>",
+            f"📐 <code>{aspect_ratio}</code> | 👤 <code>{face_tracking}</code> | 🎨 <code>{visual_style}</code> | 💬 <code>{caption_mode}</code>",
             chat_id=chat_id,
         )
 
@@ -119,45 +120,56 @@ def run_pipeline() -> None:
         meta_txt_path = out_dir / "metadata.txt"
         write_metadata_file(clips, file_name, meta_txt_path)
 
-        # 6. Upload Shorts + metadata.txt to GDrive /Ready_Shorts/<Video_Stem>/
-        video_stem = Path(file_name).stem
-        ready_subfolder = drive.get_or_create_folder(settings.ready_folder_id, video_stem)
-        drive.upload_file(meta_txt_path, ready_subfolder["id"], mime_type="text/plain")
-        for mp4 in rendered_files:
-            drive.upload_file(mp4, ready_subfolder["id"], mime_type="video/mp4")
+        # 6 & 7. Upload to Ready_Shorts & move to Processed_Videos ONLY on Full Run
+        ready_subfolder = {}
+        if not settings.test_run:
+            video_stem = Path(file_name).stem
+            ready_subfolder = drive.get_or_create_folder(settings.ready_folder_id, video_stem)
+            drive.upload_file(meta_txt_path, ready_subfolder["id"], mime_type="text/plain")
+            for mp4 in rendered_files:
+                drive.upload_file(mp4, ready_subfolder["id"], mime_type="video/mp4")
 
-        # 7. Move processed video (+ matching transcript) from /Raw_Videos -> /Processed_Videos
-        drive.move_file(file_id, settings.raw_folder_id, settings.processed_folder_id)
-        if matched_transcript_meta:
-            drive.move_file(
-                matched_transcript_meta["id"],
-                settings.raw_folder_id,
-                settings.processed_folder_id,
-            )
+            drive.move_file(file_id, settings.raw_folder_id, settings.processed_folder_id)
+            if matched_transcript_meta:
+                drive.move_file(
+                    matched_transcript_meta["id"],
+                    settings.raw_folder_id,
+                    settings.processed_folder_id,
+                )
 
         # 8. Deliver to Telegram (non-fatal if a file exceeds 49 MB or hits network limits)
-        notifier.send_document(meta_txt_path, caption=f"📝 Metadata for {file_name}", chat_id=chat_id)
+        if not settings.test_run:
+            notifier.send_document(meta_txt_path, caption=f"📝 Metadata for {file_name}", chat_id=chat_id)
         for clip, mp4 in zip(clips, rendered_files):
+            badge = "⚡ <b>TEST PREVIEW</b>" if settings.test_run else f"🔥 <b>Short {clip.index}/{len(clips)}</b>"
             caption = (
-                f"🔥 <b>Short {clip.index}/{len(clips)}</b> (Score {clip.score:.1f}/10)\n"
+                f"{badge} (Score {clip.score:.1f}/10)\n"
                 f"<b>{clip.title}</b>\n"
                 f"{' '.join(clip.hashtags[:8])}"
             )
             sent = notifier.send_video(mp4, caption=caption, chat_id=chat_id)
             if not sent:
                 notifier.send_message(
-                    f"⚠️ Could not attach <code>{mp4.name}</code> directly (size/network)—saved safely in Google Drive.",
+                    f"⚠️ Could not attach <code>{mp4.name}</code> directly (size/network)."
+                    + ("" if settings.test_run else " Saved safely in Google Drive."),
                     chat_id=chat_id,
                 )
 
-        folder_link = ready_subfolder.get("webViewLink", "")
-        done_msg = (
-            f"✅ <b>All Done!</b>\n"
-            f"Generated <b>{len(rendered_files)}</b> Shorts + <code>metadata.txt</code>.\n"
-            f"📦 Source moved to <code>/Processed_Videos</code>."
-        )
-        if folder_link:
-            done_msg += f"\n📁 <a href=\"{folder_link}\">Open Output Folder in Drive</a>"
+        if settings.test_run:
+            done_msg = (
+                "✅ <b>Quick Test Finished!</b>\n"
+                "🧪 <b>Source video stayed in <code>/Raw_Videos</code></b> and was NOT saved to <code>/Processed_Videos</code> or <code>/Ready_Shorts</code>.\n"
+                "Send /start to test another style or run Full Mode!"
+            )
+        else:
+            folder_link = ready_subfolder.get("webViewLink", "")
+            done_msg = (
+                f"✅ <b>All Done!</b>\n"
+                f"Generated <b>{len(rendered_files)}</b> Shorts + <code>metadata.txt</code>.\n"
+                f"📦 Source moved to <code>/Processed_Videos</code>."
+            )
+            if folder_link:
+                done_msg += f"\n📁 <a href=\"{folder_link}\">Open Output Folder in Drive</a>"
         notifier.send_message(done_msg, chat_id=chat_id)
 
     except Exception as exc:
@@ -171,6 +183,8 @@ def run_pipeline() -> None:
             caption_mode=caption_mode,
             chat_id=chat_id,
             visual_style=visual_style,
+            kinetic_extras=settings.kinetic_extras,
+            test_run=settings.test_run,
         )
         raise
 

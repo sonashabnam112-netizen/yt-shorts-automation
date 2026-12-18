@@ -6,7 +6,7 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +28,8 @@ class ViralClip:
     title: str
     description: str
     hashtags: list[str]
+    power_words: list[str] = field(default_factory=list)
+    callout_pairs: list[str] = field(default_factory=list)
     filename: str = ""
 
     @property
@@ -128,12 +130,12 @@ def _snap_timestamps(
             sentence_ends = [w for w in end_cands if w.word.rstrip().endswith(_SENTENCE_END_CHARS)]
             pool_e = sentence_ends or end_cands
             best_e = min(pool_e, key=lambda w: abs(w.end - target_end))
-            snapped_end = min(video_duration, best_e.end + 0.25)
+            snapped_end = min(video_duration, best_e.end + 0.12)
         else:
-            snapped_end = min(video_duration, target_end + 0.25)
+            snapped_end = min(video_duration, target_end + 0.12)
         return max(0.0, snapped_start), min(video_duration, snapped_end)
 
-    return max(0.0, target_start - 0.22), min(video_duration, target_end + 0.30)
+    return max(0.0, target_start - 0.18), min(video_duration, target_end + 0.12)
 
 
 def _remove_overlaps(clips: list[ViralClip]) -> list[ViralClip]:
@@ -194,6 +196,8 @@ Return ONLY valid JSON matching this exact schema:
       "score": 9.2,
       "self_contained_reason": "1 short sentence explaining the clear topic, hook, and complete payoff inside this clip",
       "hook_overlay": "Max 7 words punchy top banner hook",
+      "power_words": ["limit", "obstacles", "mindset", "discipline"],
+      "callout_pairs": ["NO EXCUSES", "6 MONTHS", "LOCK IN"],
       "title": "Catchy Shorts/Reels title (max 70 chars)",
       "description": "2-3 engaging lines summarizing the value/story for post caption",
       "hashtags": ["#podcast", "#mindset", "#shorts", "#viral"]
@@ -400,13 +404,15 @@ def find_viral_clips(
     caption_mode: str,
 ) -> list[ViralClip]:
     """Analyze transcript in overlapping windows with Gemini Flash (+ Groq fallback) for viral Shorts."""
-    target_clips = _compute_target_clips(video_duration, settings.max_clips)
+    target_clips = 1 if settings.test_run else _compute_target_clips(video_duration, settings.max_clips)
     windows = _build_transcript_windows(transcript.segments)
     if not windows:
         return []
+    if settings.test_run:
+        windows = windows[:1]
 
-    per_window_max = max(3, min(5, (target_clips + len(windows) - 1) // len(windows) + 1))
-    print(f"[analyzer] Target clips: {target_clips} across {len(windows)} transcript window(s)...")
+    per_window_max = 2 if settings.test_run else max(3, min(5, (target_clips + len(windows) - 1) // len(windows) + 1))
+    print(f"[analyzer] Target clips: {target_clips} (test_run={settings.test_run}) across {len(windows)} window(s)...")
 
     raw_clips: list[dict] = []
     gemini_available = bool(settings.gemini_api_key)
@@ -451,6 +457,8 @@ def find_viral_clips(
         desc = str(item.get("description", "")).strip()
         tags = [str(t).strip() for t in item.get("hashtags", []) if str(t).strip()]
         tags = [t if t.startswith("#") else f"#{t}" for t in tags]
+        p_words = [str(w).strip().lower() for w in item.get("power_words", []) if str(w).strip()]
+        callouts = [str(c).strip().upper() for c in item.get("callout_pairs", []) if str(c).strip()]
 
         validated.append(
             ViralClip(
@@ -462,10 +470,16 @@ def find_viral_clips(
                 title=title,
                 description=desc,
                 hashtags=tags,
+                power_words=p_words,
+                callout_pairs=callouts,
             )
         )
 
-    final_clips = _remove_overlaps(validated)[:target_clips]
+    ordered_non_overlap = _remove_overlaps(validated)
+    if settings.test_run and ordered_non_overlap:
+        # Prefer a fast 25-42s preview clip when multiple strong candidates exist in Quick Test mode
+        ordered_non_overlap.sort(key=lambda c: (0 if c.duration <= 45.0 else 1, -c.score))
+    final_clips = ordered_non_overlap[:target_clips]
     for i, clip in enumerate(final_clips, start=1):
         clip.index = i
         clip.filename = f"short_{i:02d}_{_slugify(clip.title)}.mp4"

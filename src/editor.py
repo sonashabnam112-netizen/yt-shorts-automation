@@ -20,7 +20,13 @@ from src.config import (
 from src.face_tracker import (
     render_card_layout,
     render_collage_layout,
+    render_debate_glow_layout,
+    render_editorial_frame_layout,
     render_glass_layout,
+    render_neon_seam_layout,
+    render_reaction_pip_layout,
+    render_retro_os_layout,
+    render_tilted_bento_layout,
     render_tracked_crop,
 )
 from src.transcriber import (
@@ -316,16 +322,45 @@ def render_short_clip(
     aspect_ratio, visual_style = resolve_aspect_and_style(aspect_ratio, visual_style)
     is_glass = visual_style in ("glass", "glass_ui")
     is_collage = visual_style == "collage"
+    is_editorial = visual_style in ("matte_square", "cinema_shutter", "white_cutout", "hook_bar")
     show_glass_player = visual_style == "glass_ui"
 
     caption_lang, caption_style = parse_caption_mode(caption_mode)
-    if is_glass:
-        preset = EDITING_PRESETS["minimal_dark" if caption_style == "minimal" else "glass_neon"]
+    if visual_style == "retro_os":
+        preset = replace(
+            EDITING_PRESETS["minimal_light"],
+            primary_color_ass="&H00161414&",
+            highlight_color_ass="&H00FF007C&",
+            uppercase_captions=True,
+            bold_base=True,
+            active_pop_scale=110,
+            words_per_caption_group=3,
+        )
+    elif visual_style == "white_cutout":
+        preset = replace(
+            EDITING_PRESETS["minimal_light"],
+            primary_color_ass="&H00161414&",
+            highlight_color_ass="&H0014145C&",
+            uppercase_captions=False,
+            bold_base=False,
+            words_per_caption_group=3,
+        )
+    elif is_glass:
+        preset = EDITING_PRESETS["minimal_dark" if caption_style == "clean_doc" else "glass_neon"]
     elif is_collage:
         base_col = EDITING_PRESETS["collage_ink"]
-        preset = replace(base_col, uppercase_captions=False, active_pop_scale=104) if caption_style == "minimal" else base_col
-    elif caption_style == "minimal":
+        preset = replace(base_col, uppercase_captions=False, active_pop_scale=104) if caption_style == "clean_doc" else base_col
+    elif caption_style == "clean_doc":
         preset = EDITING_PRESETS["minimal_light" if visual_style == "cards" else "minimal_dark"]
+    elif visual_style == "cards":
+        preset = replace(
+            EDITING_PRESETS["minimal_light"],
+            primary_color_ass="&H001A1816&",
+            highlight_color_ass="&H00325AC8&",
+            bold_base=True,
+            uppercase_captions=True,
+            words_per_caption_group=3,
+        )
     else:
         preset = settings.get_preset()
 
@@ -345,16 +380,34 @@ def render_short_clip(
     card_is_split: list[bool] = []
     card_fps = 30.0
     layout_meta: dict = {}
+    simple_renderers = {
+        "cards": render_card_layout,
+        "collage": render_collage_layout,
+        "retro_os": render_retro_os_layout,
+        "debate_glow": render_debate_glow_layout,
+        "tilted_bento": render_tilted_bento_layout,
+        "reaction_pip": render_reaction_pip_layout,
+        "neon_seam": render_neon_seam_layout,
+    }
     if is_glass:
         _, card_is_split, card_fps, layout_meta = render_glass_layout(
             raw_cut, reframed, spec.width, spec.height, face_tracking, show_player_ui=show_glass_player
         )
-    elif is_collage:
-        _, card_is_split, card_fps, layout_meta = render_collage_layout(
-            raw_cut, reframed, spec.width, spec.height, face_tracking
+    elif is_editorial:
+        hero_w = (clip.callout_pairs[0] if clip.callout_pairs else "") or clip.hook_overlay
+        _, card_is_split, card_fps, layout_meta = render_editorial_frame_layout(
+            raw_cut,
+            reframed,
+            spec.width,
+            spec.height,
+            face_tracking,
+            visual_style,
+            hero_word=hero_w,
+            show_depth_intro=(settings.kinetic_extras and visual_style in ("matte_square", "cinema_shutter", "hook_bar")),
+            assets_dir=settings.assets_dir,
         )
-    elif visual_style == "cards":
-        _, card_is_split, card_fps, layout_meta = render_card_layout(
+    elif visual_style in simple_renderers:
+        _, card_is_split, card_fps, layout_meta = simple_renderers[visual_style](
             raw_cut, reframed, spec.width, spec.height, face_tracking
         )
     elif visual_style == "crop" and face_tracking in ("single", "split", "fixed_split"):
@@ -362,11 +415,12 @@ def render_short_clip(
     else:
         _apply_ffmpeg_aspect(raw_cut, reframed, aspect_ratio, visual_style, spec.width, spec.height)
 
-    # 3. Captions + Glass/Collage UI Overlay + Final Export
+    # 3. Captions + Kinetic Typography + UI Overlays + Final Export
     ass_path: Optional[Path] = None
-    if caption_lang != "off" or show_glass_player or is_collage:
+    has_style_chrome = show_glass_player or is_collage or visual_style in ("hook_bar", "cinema_shutter", "matte_square", "white_cutout")
+    if caption_lang != "off" or has_style_chrome:
         words, segs = ([], [])
-        if caption_lang != "off":
+        if caption_lang != "off" and caption_style != "off":
             words, segs = get_clip_caption_words(raw_cut, clip.start_sec, clip.end_sec, transcript, settings)
             # Auto-convert any Hindi/Urdu script to Roman Hinglish while leaving English untouched
             words, segs = maybe_transliterate_to_hinglish(words, segs, settings)
@@ -376,7 +430,7 @@ def render_short_clip(
             cap_y = int(layout_meta.get("cap_y", int(spec.height * 0.895)))
             pos_y_fn = lambda _t, y=cap_y: y
             align, margin_v = 5, 0
-        elif is_glass or (visual_style == "cards" and card_is_split):
+        elif "y_split" in layout_meta or "y_single" in layout_meta:
             y_split = int(layout_meta.get("y_split", spec.height // 2))
             y_single = int(layout_meta.get("y_single", int(spec.height * 0.78)))
 
@@ -393,6 +447,11 @@ def render_short_clip(
         else:
             align, margin_v = 2, None
 
+        show_top_hook = visual_style == "hook_bar" or (caption_style in ("neon_green", "gold_tier") and visual_style in ("crop", "blur"))
+        top_accent = "&H004538F0&" if caption_style == "neon_green" else "&H004CC8FF&"
+        outro_txt = (clip.hook_overlay or clip.title) if (settings.kinetic_extras and visual_style in ("cinema_shutter", "matte_square", "white_cutout")) else ""
+        footer_txt = "Save for later" if visual_style == "cinema_shutter" else ""
+
         ass_path = generate_ass_subtitles(
             clip_work / "captions.ass",
             spec.width,
@@ -401,9 +460,13 @@ def render_short_clip(
             segs,
             clip.hook_overlay,
             preset,
+            caption_style=caption_style if (caption_lang != "off") else "off",
             alignment=align,
             margin_v_override=margin_v,
             pos_y_for_time=pos_y_fn,
+            pos_x_override=layout_meta.get("cap_x"),
+            power_words=clip.power_words,
+            callout_pairs=clip.callout_pairs,
             glass_header=clip.title if show_glass_player else "",
             glass_duration_sec=clip.duration if show_glass_player else 0.0,
             glass_hdr_pos=layout_meta.get("hdr_pos", (562, 162)),
@@ -411,6 +474,15 @@ def render_short_clip(
             collage_header=(clip.hook_overlay or clip.title) if is_collage else "",
             collage_duration_sec=clip.duration if is_collage else 0.0,
             collage_hdr_pos=layout_meta.get("top_hdr_pos", (spec.width // 2, int(spec.height * 0.095))),
+            top_hook_hdr=(clip.hook_overlay or clip.title) if show_top_hook else "",
+            top_hook_duration=clip.duration if show_top_hook else 0.0,
+            top_hook_pos=layout_meta.get("top_hdr_pos", (spec.width // 2, int(spec.height * 0.11))),
+            top_hook_accent_ass=top_accent,
+            footer_note=footer_txt,
+            footer_duration=clip.duration if footer_txt else 0.0,
+            footer_pos=layout_meta.get("footer_pos", (spec.width // 2, int(spec.height * 0.88))),
+            outro_quote=outro_txt,
+            outro_total_sec=clip.duration if outro_txt else 0.0,
         )
 
     _apply_overlays_and_finalize(reframed, final_mp4, ass_path, preset, settings)

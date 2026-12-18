@@ -411,28 +411,50 @@ def _build_light_canvas_with_shadows(
     target_h: int,
     boxes: list[tuple[int, int, int, int, int]],
 ) -> tuple[np.ndarray, list[tuple[int, int, int, int, np.ndarray, np.ndarray]]]:
-    """Precompute soft off-white canvas with baked drop-shadows and reusable alpha masks."""
+    """Precompute warm cream editorial paper canvas with crisp white photo borders & soft drop-shadows."""
     grad = np.linspace(0.0, 1.0, target_h, dtype=np.float32)[:, None, None]
-    top_bgr = np.array([247, 245, 244], dtype=np.float32)   # #F4F5F7
-    bot_bgr = np.array([240, 234, 229], dtype=np.float32)   # #E5EAF0
+    top_bgr = np.array([234, 241, 246], dtype=np.float32)   # Warm #F6F1EA in BGR
+    bot_bgr = np.array([216, 228, 236], dtype=np.float32)   # Warm #ECE4D8 in BGR
     canvas = (top_bgr * (1.0 - grad) + bot_bgr * grad).astype(np.uint8)
     canvas = np.broadcast_to(canvas, (target_h, target_w, 3)).copy()
+    # Subtle warm paper texture grain
+    rng = np.random.default_rng(108)
+    grain = rng.normal(0.0, 2.0, (target_h, target_w, 1)).astype(np.float32)
+    canvas = np.clip(canvas.astype(np.float32) + grain, 195.0, 250.0).astype(np.uint8)
 
-    # Bake soft Gaussian drop shadow for each card box onto the static canvas
     shadow_layer = np.zeros((target_h, target_w), dtype=np.float32)
     slot_masks: list[tuple[int, int, int, int, np.ndarray, np.ndarray]] = []
+    border_pad = 7
     for x, y, w, h, r in boxes:
-        mask = _make_rounded_mask(w, h, r)
-        sy = min(target_h - h, y + 12)
-        shadow_layer[sy : sy + h, x : x + w] = np.maximum(
-            shadow_layer[sy : sy + h, x : x + w], mask.astype(np.float32) / 255.0
+        bx0 = max(0, x - border_pad)
+        by0 = max(0, y - border_pad)
+        bx1 = min(target_w, x + w + border_pad)
+        by1 = min(target_h, y + h + border_pad)
+        bw, bh = max(2, bx1 - bx0), max(2, by1 - by0)
+        bmask = _make_rounded_mask(bw, bh, r + 4)
+        sy = min(target_h - bh, by0 + 12)
+        shadow_layer[sy : sy + bh, bx0 : bx0 + bw] = np.maximum(
+            shadow_layer[sy : sy + bh, bx0 : bx0 + bw], bmask.astype(np.float32) / 255.0
         )
+
+        mask = _make_rounded_mask(w, h, r)
         alpha_u16 = mask[:, :, None].astype(np.uint16)
         inv_u16 = (255 - mask)[:, :, None].astype(np.uint16)
         slot_masks.append((x, y, w, h, alpha_u16, inv_u16))
 
-    shadow_blur = cv2.GaussianBlur(shadow_layer, (45, 45), 14) * 0.14
+    shadow_blur = cv2.GaussianBlur(shadow_layer, (45, 45), 14) * 0.16
     canvas = np.clip(canvas.astype(np.float32) * (1.0 - shadow_blur[:, :, None]), 0, 255).astype(np.uint8)
+    # Paint crisp white photo frame border behind each rounded cutout
+    for x, y, w, h, r in boxes:
+        bx0 = max(0, x - border_pad)
+        by0 = max(0, y - border_pad)
+        bx1 = min(target_w, x + w + border_pad)
+        by1 = min(target_h, y + h + border_pad)
+        bw, bh = max(2, bx1 - bx0), max(2, by1 - by0)
+        bmask = _make_rounded_mask(bw, bh, r + 4)[:, :, None].astype(np.uint16)
+        binv = 255 - bmask
+        roi = canvas[by0:by1, bx0:bx1].astype(np.uint16)
+        canvas[by0:by1, bx0:bx1] = ((255 * bmask + roi * binv) // 255).astype(np.uint8)
     return canvas, slot_masks
 
 
@@ -1167,3 +1189,673 @@ def render_collage_layout(
         "cap_y": cap_y,
     }
     return output_clip, is_split_frames, fps, layout_meta
+
+
+def _prepare_tracking_context(
+    input_clip: Path,
+    mode: str,
+) -> tuple[float, int, list[dict], list[float], list[bool]]:
+    """Shared face-tracking timeline setup reused across all custom visual layouts."""
+    fps, total_frames = _probe_video_meta(input_clip)
+    split_timeline: list[dict] = []
+    single_centers: list[float] = []
+    if mode == "split":
+        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+    elif mode == "single":
+        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+
+    is_split_frames = [
+        True
+        if mode == "fixed_split"
+        else (mode == "split" and bool(split_timeline) and st["mode"] == "split")
+        for st in (split_timeline if split_timeline else [{"mode": "single"}] * max(total_frames, 1))
+    ]
+    return fps, total_frames, split_timeline, single_centers, is_split_frames
+
+
+def _resolve_frame_coords(
+    mode: str,
+    idx: int,
+    split_timeline: list[dict],
+    single_centers: list[float],
+) -> tuple[bool, float, float, float, float, float, float]:
+    """Return (use_split, lx, ly, rx, ry, scx, scy) for frame idx."""
+    use_split = False
+    lx, ly, rx, ry = 0.25, 0.45, 0.75, 0.45
+    scx, scy = 0.5, 0.44
+    if mode == "fixed_split":
+        use_split = True
+    elif mode == "split" and split_timeline:
+        st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
+        if st["mode"] == "split":
+            use_split = True
+            lx, ly, rx, ry = st["lx"], st["ly"], st["rx"], st["ry"]
+        else:
+            scx, scy = st["cx"], st["cy"]
+    elif mode == "single" and single_centers:
+        scx = single_centers[idx] if idx < len(single_centers) else single_centers[-1]
+    return use_split, lx, ly, rx, ry, scx, scy
+
+
+def _apply_cinema_lut(bgr: np.ndarray, grade: str = "moody") -> np.ndarray:
+    """Apply fast vectorized film color grading without FFmpeg double-pass overhead."""
+    f = bgr.astype(np.float32) / 255.0
+    if grade == "vintage":
+        # Desaturated warm film fade for White Header Strip look
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)[:, :, None] / 255.0
+        f = f * 0.72 + gray * 0.28
+        f = np.clip((f - 0.5) * 0.94 + 0.52, 0.06, 0.95)
+        f[:, :, 2] = np.clip(f[:, :, 2] * 1.03, 0.0, 1.0)
+        f[:, :, 0] = np.clip(f[:, :, 0] * 0.96, 0.0, 1.0)
+    elif grade == "moody":
+        # Deep studio blacks, crisp contrast, subtle teal-warm separation
+        f = np.clip((f - 0.48) * 1.18 + 0.46, 0.0, 1.0)
+        f[:, :, 0] = np.clip(f[:, :, 0] * 0.95, 0.0, 1.0)
+        f[:, :, 2] = np.clip(f[:, :, 2] * 1.04, 0.0, 1.0)
+    return (f * 255.0).astype(np.uint8)
+
+
+def _extract_person_alpha_ema(
+    seg_model,
+    bgr_crop: np.ndarray,
+    prev_alpha: Optional[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute temporally smoothed soft person foreground alpha [0..1] via SelfieSegmentation."""
+    rgb = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2RGB)
+    res = seg_model.process(rgb)
+    if res.segmentation_mask is None:
+        h, w = bgr_crop.shape[:2]
+        full = np.ones((h, w), dtype=np.float32)
+        return full, full
+    raw = np.clip((res.segmentation_mask - 0.32) / 0.36, 0.0, 1.0).astype(np.float32)
+    raw = cv2.GaussianBlur(raw, (7, 7), 2.0)
+    if prev_alpha is not None and prev_alpha.shape == raw.shape:
+        smooth = 0.65 * raw + 0.35 * prev_alpha
+    else:
+        smooth = raw
+    return smooth, smooth
+
+
+def _find_best_font_file(assets_dir: Optional[Path], preferred: tuple[str, ...]) -> Optional[str]:
+    candidates: list[Path] = []
+    if assets_dir:
+        fdir = assets_dir / "fonts"
+        for name in preferred:
+            candidates.append(fdir / name)
+    candidates.extend(
+        [
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+        ]
+    )
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    return None
+
+
+def _render_depth_title_layer(
+    w: int,
+    h: int,
+    hero_word: str,
+    y_center: int,
+    assets_dir: Optional[Path] = None,
+    color_bgr: tuple[int, int, int] = (42, 42, 232),
+) -> np.ndarray:
+    """Pre-render giant condensed bold headline layer for Text-Behind-Speaker depth compositing."""
+    word = " ".join(hero_word.strip().upper().split()[:2])[:16]
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    if not word:
+        return rgba
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        font_path = _find_best_font_file(assets_dir, ("BebasNeue.ttf", "Montserrat.ttf"))
+        size = int(round(w * (0.20 if len(word) <= 8 else 0.145)))
+        font = ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default()
+        pil_img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(pil_img)
+        rgb_col = (color_bgr[2], color_bgr[1], color_bgr[0], 248)
+        draw.text((w // 2, y_center), word, font=font, fill=rgb_col, anchor="mm")
+        arr = np.array(pil_img, dtype=np.uint8)
+        rgba[:, :, 0] = arr[:, :, 2]
+        rgba[:, :, 1] = arr[:, :, 1]
+        rgba[:, :, 2] = arr[:, :, 0]
+        rgba[:, :, 3] = arr[:, :, 3]
+        return rgba
+    except Exception:
+        bg = np.zeros((h, w, 3), dtype=np.uint8)
+        scale = max(1.6, w / 300.0)
+        cv2.putText(bg, word, (int(w * 0.08), y_center), cv2.FONT_HERSHEY_SIMPLEX, scale, color_bgr, max(6, int(w * 0.018)), cv2.LINE_AA)
+        m = np.any(bg > 0, axis=2)
+        rgba[m, 0:3] = bg[m]
+        rgba[m, 3] = 240
+        return rgba
+
+
+def _draw_neon_glow_frame(
+    canvas: np.ndarray,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    radius: int,
+    glow_bgr: tuple[int, int, int],
+    core_bgr: tuple[int, int, int],
+) -> None:
+    """Paint soft multi-pass outer neon aura around a rounded window on dark canvas."""
+    ring = np.zeros(canvas.shape[:2], dtype=np.float32)
+    outer = _make_rounded_mask(w + 10, h + 10, radius + 3)
+    inner = np.zeros_like(outer)
+    inner[5 : 5 + h, 5 : 5 + w] = _make_rounded_mask(w, h, radius)
+    rim = cv2.subtract(outer, inner).astype(np.float32) / 255.0
+    x0, y0 = max(0, x - 5), max(0, y - 5)
+    x1, y1 = min(canvas.shape[1], x0 + w + 10), min(canvas.shape[0], y0 + h + 10)
+    ring[y0:y1, x0:x1] = rim[: y1 - y0, : x1 - x0]
+    aura = cv2.GaussianBlur(ring, (55, 55), 18) * 1.45
+    core = cv2.GaussianBlur(ring, (9, 9), 2.5)
+    glow_col = np.array(glow_bgr, dtype=np.float32)[None, None, :]
+    core_col = np.array(core_bgr, dtype=np.float32)[None, None, :]
+    out_f = canvas.astype(np.float32) + aura[:, :, None] * glow_col + core[:, :, None] * core_col * 0.85
+    canvas[:] = np.clip(out_f, 0, 255).astype(np.uint8)
+
+
+def render_retro_os_layout(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+) -> tuple[Path, list[bool], float, dict]:
+    """Render Neo-Brutalist macOS Window + Graph-Paper Grid + Yellow Caption Window."""
+    fps, total_frames, split_tl, single_c, is_split_frames = _prepare_tracking_context(input_clip, mode)
+    is_landscape = target_w > target_h
+
+    # Graph paper background + retro grid + floating tags
+    def _make_grid_bg(slots: list[tuple[int, int, int, int, str]], cap_box: tuple[int, int, int, int]) -> tuple[np.ndarray, list]:
+        bg = np.full((target_h, target_w, 3), (249, 246, 244), dtype=np.uint8)  # #F4F6F9 BGR
+        grid_col = (234, 227, 221)
+        step = max(36, target_w // 22)
+        for gx in range(0, target_w, step):
+            cv2.line(bg, (gx, 0), (gx, target_h), grid_col, 1)
+        for gy in range(0, target_h, step):
+            cv2.line(bg, (0, gy), (target_w, gy), grid_col, 1)
+
+        # Retro desktop pill tags & cursor arrow accents
+        bar_h = max(34, int(round(target_h * 0.026)))
+        win_masks = []
+        for wx, wy, ww, wh, title_txt in slots:
+            # Offset solid black brutalist shadow
+            cv2.rectangle(bg, (wx + 8, wy + 8), (wx + ww + 8, wy + wh + 8), (18, 18, 22), -1)
+            # Window frame + chrome header bar
+            cv2.rectangle(bg, (wx, wy), (wx + ww, wy + wh), (242, 244, 247), -1)
+            cv2.rectangle(bg, (wx, wy), (wx + ww, wy + wh), (20, 20, 24), 3)
+            cv2.line(bg, (wx, wy + bar_h), (wx + ww, wy + bar_h), (20, 20, 24), 2)
+            for di, dcol in enumerate(((85, 95, 255), (60, 195, 255), (100, 210, 65))):
+                cv2.circle(bg, (wx + 20 + di * 22, wy + bar_h // 2), 6, dcol, -1, cv2.LINE_AA)
+            cv2.putText(bg, title_txt, (wx + ww // 2 - len(title_txt) * 5, wy + bar_h // 2 + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (30, 30, 36), 1, cv2.LINE_AA)
+            vx, vy, vw, vh = wx + 3, wy + bar_h + 2, ww - 6, wh - bar_h - 5
+            win_masks.append((vx, vy, vw, vh))
+
+        # Bright Yellow macOS caption bar window
+        cx0, cy0, cw0, ch0 = cap_box
+        c_bar_h = max(24, int(round(ch0 * 0.24)))
+        cv2.rectangle(bg, (cx0 + 7, cy0 + 7), (cx0 + cw0 + 7, cy0 + ch0 + 7), (18, 18, 22), -1)
+        cv2.rectangle(bg, (cx0, cy0), (cx0 + cw0, cy0 + ch0), (0, 232, 255), -1)  # #FFE800 BGR
+        cv2.rectangle(bg, (cx0, cy0), (cx0 + cw0, cy0 + c_bar_h), (242, 244, 247), -1)
+        cv2.rectangle(bg, (cx0, cy0), (cx0 + cw0, cy0 + ch0), (20, 20, 24), 3)
+        cv2.line(bg, (cx0, cy0 + c_bar_h), (cx0 + cw0, cy0 + c_bar_h), (20, 20, 24), 2)
+        for di, dcol in enumerate(((85, 95, 255), (60, 195, 255), (100, 210, 65))):
+            cv2.circle(bg, (cx0 + 18 + di * 20, cy0 + c_bar_h // 2), 5, dcol, -1, cv2.LINE_AA)
+
+        # Tiny pixel cursor pointer beside yellow window
+        px_cur, py_cur = cx0 + cw0 - 65, cy0 + ch0 - 10
+        pts_c = np.array([[px_cur, py_cur], [px_cur + 4, py_cur + 26], [px_cur + 12, py_cur + 20], [px_cur + 22, py_cur + 18]])
+        cv2.fillPoly(bg, [pts_c], (255, 255, 255))
+        cv2.polylines(bg, [pts_c], True, (20, 20, 24), 2, cv2.LINE_AA)
+        return bg, win_masks
+
+    if is_landscape:
+        ww = int(round(target_w * 0.42))
+        wh = int(round(target_h * 0.56))
+        wy = int(round(target_h * 0.14))
+        sp_slots_def = [(int(target_w * 0.06), wy, ww, wh, "HOST_CAM.MOV"), (target_w - int(target_w * 0.06) - ww, wy, ww, wh, "GUEST_CAM.MOV")]
+        sg_slots_def = [(int(target_w * 0.16), int(target_h * 0.10), int(target_w * 0.68), int(target_h * 0.61), "MAIN_FEED.MOV")]
+        cap_sp = (int(target_w * 0.14), int(target_h * 0.74), int(target_w * 0.72), int(target_h * 0.14))
+        cap_sg = cap_sp
+    else:
+        ww = int(round(target_w * 0.78))
+        wh = int(round(target_h * 0.30))
+        wx = (target_w - ww) // 2
+        sp_slots_def = [(wx, int(target_h * 0.115), ww, wh, "HOST_CAM.MOV"), (wx, int(target_h * 0.545), ww, wh, "GUEST_CAM.MOV")]
+        sg_slots_def = [(wx, int(target_h * 0.145), ww, int(round(target_h * 0.54)), "MAIN_FEED.MOV")]
+        cap_sp = (int(target_w * 0.09), int(target_h * 0.43), int(target_w * 0.82), int(target_h * 0.095))
+        cap_sg = (int(target_w * 0.09), int(target_h * 0.715), int(target_w * 0.82), int(target_h * 0.105))
+
+    split_bg, split_win = _make_grid_bg(sp_slots_def, cap_sp)
+    single_bg, single_win = _make_grid_bg(sg_slots_def, cap_sg)
+
+    def _cap_mid_y(cb: tuple[int, int, int, int]) -> int:
+        bar_h = max(24, int(round(cb[3] * 0.24)))
+        return cb[1] + bar_h + (cb[3] - bar_h) // 2
+
+    # Gradient bottom progress pill
+    pb_w = int(round(target_w * 0.74))
+    pb_h = max(44, int(round(target_h * 0.033)))
+    pb_x = (target_w - pb_w) // 2
+    pb_y = int(round(target_h * 0.905)) if not is_landscape else int(round(target_h * 0.92))
+    bar_x0, bar_x1 = pb_x + 48, pb_x + pb_w - 48
+    bar_bw = max(60, bar_x1 - bar_x0)
+    bar_by = pb_y + (pb_h - 8) // 2
+    bt = np.linspace(0.0, 1.0, bar_bw, dtype=np.float32)
+    bgrad = np.zeros((8, bar_bw, 3), dtype=np.uint8)
+    bgrad[:, :, 0] = (230 * (1.0 - bt) + 245 * bt).astype(np.uint8)
+    bgrad[:, :, 1] = (225 * (1.0 - bt) + 115 * bt).astype(np.uint8)
+    bgrad[:, :, 2] = (50 * (1.0 - bt) + 220 * bt).astype(np.uint8)
+
+    def _draw_retro_bar(canvas: np.ndarray, idx: int) -> None:
+        cv2.rectangle(canvas, (pb_x + 4, pb_y + 4), (pb_x + pb_w + 4, pb_y + pb_h + 4), (195, 200, 210), -1)
+        cv2.rectangle(canvas, (pb_x, pb_y), (pb_x + pb_w, pb_y + pb_h), (252, 252, 254), -1)
+        cv2.rectangle(canvas, (pb_x, pb_y), (pb_x + pb_w, pb_y + pb_h), (30, 30, 36), 2)
+        cv2.rectangle(canvas, (bar_x0, bar_by), (bar_x1, bar_by + 8), (218, 222, 230), -1)
+        fw = max(4, int(round(bar_bw * _clamp(idx / max(total_frames - 1, 1), 0.03, 1.0))))
+        canvas[bar_by : bar_by + 8, bar_x0 : bar_x0 + fw] = bgrad[:, :fw]
+        cv2.circle(canvas, (bar_x0 + fw, bar_by + 4), 8, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(canvas, (bar_x0 + fw, bar_by + 4), 8, (30, 30, 36), 2, cv2.LINE_AA)
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        if use_split:
+            canvas = split_bg.copy()
+            xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
+            xbr = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
+            vx1, vy1, vw1, vh1 = split_win[0]
+            vx2, vy2, vw2, vh2 = split_win[1]
+            canvas[vy1 : vy1 + vh1, vx1 : vx1 + vw1] = _crop_box_around(frame, lx, ly, vw1, vh1, max_width_frac=0.50, x_bounds=xbl)
+            canvas[vy2 : vy2 + vh2, vx2 : vx2 + vw2] = _crop_box_around(frame, rx, ry, vw2, vh2, max_width_frac=0.50, x_bounds=xbr)
+        else:
+            canvas = single_bg.copy()
+            vx, vy, vw, vh = single_win[0]
+            canvas[vy : vy + vh, vx : vx + vw] = _crop_box_around(frame, scx, scy, vw, vh, anchor_y=0.35)
+        _draw_retro_bar(canvas, idx)
+        return canvas
+
+    _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    return output_clip, is_split_frames, fps, {"y_split": _cap_mid_y(cap_sp), "y_single": _cap_mid_y(cap_sg)}
+
+
+def render_debate_glow_layout(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+) -> tuple[Path, list[bool], float, dict]:
+    """Render Dark Smoke Debate Split: Cyan Top Glow vs Crimson Red Bottom Glow."""
+    fps, total_frames, split_tl, single_c, is_split_frames = _prepare_tracking_context(input_clip, mode)
+    is_landscape = target_w > target_h
+
+    def _make_smoke_bg(boxes_cols: list[tuple[int, int, int, int, int, tuple[int, int, int], tuple[int, int, int]]]) -> tuple[np.ndarray, list]:
+        bg = np.full((target_h, target_w, 3), (22, 18, 18), dtype=np.uint8)
+        yy, xx = np.mgrid[0:target_h, 0:target_w].astype(np.float32)
+        dist = np.hypot((xx - target_w * 0.5) / (target_w * 0.6), (yy - target_h * 0.5) / (target_h * 0.6))
+        bg = np.clip(bg.astype(np.float32) * (1.15 - 0.35 * np.clip(dist, 0.0, 1.3)[:, :, None]), 8, 36).astype(np.uint8)
+        slots = []
+        for x, y, w, h, r, glow_bgr, core_bgr in boxes_cols:
+            _draw_neon_glow_frame(bg, x, y, w, h, r, glow_bgr, core_bgr)
+            m = _make_rounded_mask(w, h, r)
+            slots.append((x, y, w, h, m[:, :, None].astype(np.uint16), (255 - m)[:, :, None].astype(np.uint16)))
+        return bg, slots
+
+    cyan_g, cyan_c = (235, 165, 50), (255, 225, 130)
+    red_g, red_c = (65, 55, 235), (120, 115, 255)
+    if is_landscape:
+        cw = int(round(target_w * 0.41))
+        ch = int(round(target_h * 0.64))
+        cy = int(round(target_h * 0.09))
+        sp_defs = [(int(target_w * 0.06), cy, cw, ch, 26, cyan_g, cyan_c), (target_w - int(target_w * 0.06) - cw, cy, cw, ch, 26, red_g, red_c)]
+        sg_defs = [(int(target_w * 0.14), int(target_h * 0.08), int(target_w * 0.72), int(target_h * 0.68), 28, cyan_g, cyan_c)]
+        y_split, y_single = int(round(target_h * 0.85)), int(round(target_h * 0.87))
+    else:
+        cw = int(round(target_w * 0.80))
+        ch = int(round(target_h * 0.34))
+        cx = (target_w - cw) // 2
+        sp_defs = [(cx, int(target_h * 0.085), cw, ch, 28, cyan_g, cyan_c), (cx, int(target_h * 0.575), cw, ch, 28, red_g, red_c)]
+        sg_defs = [(cx, int(target_h * 0.13), cw, int(round(target_h * 0.56)), 30, cyan_g, cyan_c)]
+        y_split, y_single = target_h // 2, int(round(target_h * 0.79))
+
+    split_bg, split_slots = _make_smoke_bg(sp_defs)
+    single_bg, single_slots = _make_smoke_bg(sg_defs)
+    sp_w, sp_h = sp_defs[0][2], sp_defs[0][3]
+    sg_w, sg_h = sg_defs[0][2], sg_defs[0][3]
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        if use_split:
+            out = split_bg.copy()
+            xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
+            xbr = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
+            _paste_card(out, _crop_box_around(frame, lx, ly, sp_w, sp_h, max_width_frac=0.50, x_bounds=xbl), split_slots[0])
+            _paste_card(out, _crop_box_around(frame, rx, ry, sp_w, sp_h, max_width_frac=0.50, x_bounds=xbr), split_slots[1])
+            return out
+        out = single_bg.copy()
+        _paste_card(out, _crop_box_around(frame, scx, scy, sg_w, sg_h, anchor_y=0.35), single_slots[0])
+        return out
+
+    _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    return output_clip, is_split_frames, fps, {"y_split": y_split, "y_single": y_single}
+
+
+def render_tilted_bento_layout(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+) -> tuple[Path, list[bool], float, dict]:
+    """Render Deep Indigo Vignette + Slanted Polaroid Bento Cards."""
+    fps, total_frames, split_tl, single_c, is_split_frames = _prepare_tracking_context(input_clip, mode)
+    is_landscape = target_w > target_h
+
+    yy, xx = np.mgrid[0:target_h, 0:target_w].astype(np.float32)
+    rad = np.clip(np.hypot((xx - target_w * 0.5) / (target_w * 0.55), (yy - target_h * 0.5) / (target_h * 0.55)), 0.0, 1.3)
+    deep_bg = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    deep_bg[:, :, 0] = np.clip(48.0 - 22.0 * rad, 14, 48).astype(np.uint8)
+    deep_bg[:, :, 1] = np.clip(18.0 - 8.0 * rad, 8, 18).astype(np.uint8)
+    deep_bg[:, :, 2] = np.clip(32.0 - 15.0 * rad, 12, 32).astype(np.uint8)
+
+    if is_landscape:
+        cw, ch = int(round(target_w * 0.37)), int(round(target_h * 0.60))
+        sp_cfg = [(int(target_w * 0.27), int(target_h * 0.44), cw, ch, -3.5), (int(target_w * 0.73), int(target_h * 0.44), cw, ch, 3.5)]
+        sg_cfg = [(target_w // 2, int(target_h * 0.45), int(target_w * 0.58), int(target_h * 0.65), -2.5)]
+        y_split, y_single = int(round(target_h * 0.85)), int(round(target_h * 0.88))
+    else:
+        cw, ch = int(round(target_w * 0.60)), int(round(target_h * 0.37))
+        sp_cfg = [(int(target_w * 0.38), int(target_h * 0.32), cw, ch, -4.0), (int(target_w * 0.62), int(target_h * 0.68), cw, ch, 4.0)]
+        sg_cfg = [(target_w // 2, int(target_h * 0.43), int(target_w * 0.74), int(target_h * 0.56), -2.8)]
+        y_split, y_single = target_h // 2, int(round(target_h * 0.80))
+
+    def _prep_warp_slot(cx: int, cy: int, w: int, h: int, angle_deg: float) -> tuple:
+        mask = _make_rounded_mask(w, h, 26)
+        rim = cv2.subtract(_make_rounded_mask(w + 6, h + 6, 28), np.pad(mask, 3))
+        m_mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
+        m_mat[0, 2] += cx - w / 2.0
+        m_mat[1, 2] += cy - h / 2.0
+        w_mask = cv2.warpAffine(mask, m_mat, (target_w, target_h), flags=cv2.INTER_LINEAR)
+        w_rim = cv2.warpAffine(rim, cv2.getRotationMatrix2D(((w + 6) / 2.0, (h + 6) / 2.0), angle_deg, 1.0) + np.array([[0, 0, cx - (w + 6) / 2.0], [0, 0, cy - (h + 6) / 2.0]], dtype=np.float64), (target_w, target_h))
+        return w, h, m_mat, w_mask[:, :, None].astype(np.uint16), (255 - w_mask)[:, :, None].astype(np.uint16), w_rim
+
+    sp_slots = [_prep_warp_slot(*cfg) for cfg in sp_cfg]
+    sg_slots = [_prep_warp_slot(*cfg) for cfg in sg_cfg]
+
+    def _blend_warped(canvas: np.ndarray, crop: np.ndarray, slot: tuple) -> None:
+        _, _, m_mat, a_u16, inv_u16, w_rim = slot
+        warped = cv2.warpAffine(crop, m_mat, (target_w, target_h), flags=cv2.INTER_LINEAR)
+        canvas[:] = ((warped.astype(np.uint16) * a_u16 + canvas.astype(np.uint16) * inv_u16) // 255).astype(np.uint8)
+        rm = w_rim > 90
+        canvas[rm] = (225, 220, 232)
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        canvas = deep_bg.copy()
+        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        if use_split:
+            xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
+            xbr = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
+            c1 = _crop_box_around(frame, lx, ly, sp_slots[0][0], sp_slots[0][1], max_width_frac=0.50, x_bounds=xbl)
+            c2 = _crop_box_around(frame, rx, ry, sp_slots[1][0], sp_slots[1][1], max_width_frac=0.50, x_bounds=xbr)
+            _blend_warped(canvas, c1, sp_slots[0])
+            _blend_warped(canvas, c2, sp_slots[1])
+            return canvas
+        cs = _crop_box_around(frame, scx, scy, sg_slots[0][0], sg_slots[0][1], anchor_y=0.36)
+        _blend_warped(canvas, cs, sg_slots[0])
+        return canvas
+
+    _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    return output_clip, is_split_frames, fps, {"y_split": y_split, "y_single": y_single}
+
+
+def render_reaction_pip_layout(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+) -> tuple[Path, list[bool], float, dict]:
+    """Render Fullscreen Active Speaker + Top-Right Corner Rounded PiP Listener Box."""
+    fps, total_frames = _probe_video_meta(input_clip)
+    split_tl = _analyze_split_timeline(input_clip, total_frames) if mode in ("split", "fixed_split") else []
+    active_c = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+    is_split_frames = [False] * max(total_frames, 1)
+
+    pip_w = int(round(target_w * (0.24 if target_w > target_h else 0.31)))
+    pip_h = int(round(pip_w * 0.92))
+    pip_x = target_w - pip_w - max(28, int(round(target_w * 0.042)))
+    pip_y = max(36, int(round(target_h * 0.045)))
+    pip_mask = _make_rounded_mask(pip_w, pip_h, 24)
+    pip_a = pip_mask[:, :, None].astype(np.uint16)
+    pip_inv = (255 - pip_mask)[:, :, None].astype(np.uint16)
+    b_mask = _make_rounded_mask(pip_w + 8, pip_h + 8, 26)
+    ring_a = cv2.subtract(b_mask, np.pad(pip_mask, 4))[:, :, None].astype(np.uint16)
+    ring_inv = 255 - ring_a
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        act_x = active_c[idx] if idx < len(active_c) else (active_c[-1] if active_c else 0.5)
+        st = split_tl[idx] if (split_tl and idx < len(split_tl)) else None
+        has_two = mode == "fixed_split" or (st is not None and st["mode"] == "split")
+        if has_two:
+            lx = 0.25 if mode == "fixed_split" else st["lx"]
+            ly = 0.44 if mode == "fixed_split" else st["ly"]
+            rx = 0.75 if mode == "fixed_split" else st["rx"]
+            ry = 0.44 if mode == "fixed_split" else st["ry"]
+            if abs(act_x - lx) <= abs(act_x - rx):
+                main_c = _crop_box_around(frame, lx, ly, target_w, target_h, max_width_frac=0.50, x_bounds=(0.0, 0.50), anchor_y=0.38)
+                pip_c = _crop_box_around(frame, rx, ry, pip_w, pip_h, max_width_frac=0.50, x_bounds=(0.50, 1.0), anchor_y=0.36)
+            else:
+                main_c = _crop_box_around(frame, rx, ry, target_w, target_h, max_width_frac=0.50, x_bounds=(0.50, 1.0), anchor_y=0.38)
+                pip_c = _crop_box_around(frame, lx, ly, pip_w, pip_h, max_width_frac=0.50, x_bounds=(0.0, 0.50), anchor_y=0.36)
+            roi = main_c[pip_y : pip_y + pip_h, pip_x : pip_x + pip_w]
+            main_c[pip_y : pip_y + pip_h, pip_x : pip_x + pip_w] = (
+                (pip_c.astype(np.uint16) * pip_a + roi.astype(np.uint16) * pip_inv) // 255
+            ).astype(np.uint8)
+            bx0, by0 = pip_x - 4, pip_y - 4
+            broi = main_c[by0 : by0 + pip_h + 8, bx0 : bx0 + pip_w + 8].astype(np.uint16)
+            main_c[by0 : by0 + pip_h + 8, bx0 : bx0 + pip_w + 8] = ((250 * ring_a + broi * ring_inv) // 255).astype(np.uint8)
+            return main_c
+
+        cx = st["cx"] if st else (act_x if mode == "single" else 0.5)
+        cy = st["cy"] if st else 0.44
+        return _crop_box_around(frame, cx, cy, target_w, target_h, anchor_y=0.40)
+
+    _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    return output_clip, is_split_frames, fps, {"y_split": int(target_h * 0.78), "y_single": int(target_h * 0.78)}
+
+
+def render_neon_seam_layout(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+) -> tuple[Path, list[bool], float, dict]:
+    """Render Fullscreen Split with Glowing Purple Divider + Floating Dark Neon Pill."""
+    fps, total_frames, split_tl, single_c, is_split_frames = _prepare_tracking_context(input_clip, mode)
+    is_landscape = target_w > target_h
+    pw = min(880, int(round(target_w * 0.84)))
+    ph = max(92, int(round(target_h * 0.068)))
+    px = (target_w - pw) // 2
+    py_split = (target_h - ph) // 2 if not is_landscape else int(round(target_h * 0.76))
+    py_single = int(round(target_h * 0.74))
+    p_mask = _make_rounded_mask(pw, ph, 22)
+    p_a = (p_mask.astype(np.uint16) * 235 // 255)[:, :, None]
+    p_inv = 255 - p_a
+    p_border = cv2.subtract(_make_rounded_mask(pw + 4, ph + 4, 24), np.pad(p_mask, 2))[:, :, None].astype(np.uint16)
+
+    def _draw_pill(canvas: np.ndarray, py: int, draw_seam: bool) -> None:
+        if draw_seam and not is_landscape:
+            sy = target_h // 2
+            cv2.line(canvas, (0, sy), (target_w, sy), (240, 120, 185), 4, cv2.LINE_AA)
+            cv2.line(canvas, (0, sy), (target_w, sy), (255, 220, 245), 2, cv2.LINE_AA)
+        roi = canvas[py : py + ph, px : px + pw].astype(np.uint16)
+        dark_fill = np.full((ph, pw, 3), (24, 18, 22), dtype=np.uint16)
+        canvas[py : py + ph, px : px + pw] = ((dark_fill * p_a + roi * p_inv) // 255).astype(np.uint8)
+        bx0, by0 = px - 2, py - 2
+        broi = canvas[by0 : by0 + ph + 4, bx0 : bx0 + pw + 4].astype(np.uint16)
+        purple_col = np.array([245, 110, 165], dtype=np.uint16)[None, None, :]
+        canvas[by0 : by0 + ph + 4, bx0 : bx0 + pw + 4] = ((purple_col * p_border + broi * (255 - p_border)) // 255).astype(np.uint8)
+
+    half_h = target_h // 2
+    half_w = target_w // 2
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        if use_split:
+            xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
+            xbr = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
+            canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+            if is_landscape:
+                canvas[:, :half_w] = _crop_box_around(frame, lx, ly, half_w, target_h, max_width_frac=0.50, x_bounds=xbl)
+                canvas[:, half_w:] = _crop_box_around(frame, rx, ry, target_w - half_w, target_h, max_width_frac=0.50, x_bounds=xbr)
+            else:
+                canvas[:half_h, :] = _crop_box_around(frame, lx, ly, target_w, half_h, max_width_frac=0.50, x_bounds=xbl)
+                canvas[half_h:, :] = _crop_box_around(frame, rx, ry, target_w, target_h - half_h, max_width_frac=0.50, x_bounds=xbr)
+            _draw_pill(canvas, py_split, True)
+            return canvas
+        canvas = _crop_box_around(frame, scx, scy, target_w, target_h, anchor_y=0.38)
+        _draw_pill(canvas, py_single, False)
+        return canvas
+
+    _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    return output_clip, is_split_frames, fps, {"y_split": py_split + ph // 2, "y_single": py_single + ph // 2}
+
+
+def render_editorial_frame_layout(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+    style: str,
+    hero_word: str = "",
+    show_depth_intro: bool = False,
+    assets_dir: Optional[Path] = None,
+) -> tuple[Path, list[bool], float, dict]:
+    """
+    Unified renderer for:
+    - matte_square: Pure black matte + centered rounded 1:1 square + end fade
+    - cinema_shutter: 0.55s opening cinema shutter + wide 16:9/21:9 bar + mood grade
+    - white_cutout: Pure black canvas + rounded white card + SelfieSegmentation cutout on left
+    - hook_bar: Vertical portrait feathered seamlessly into black top/bottom hook bands
+    Optional 2.2s Text-Behind-Speaker depth layer when show_depth_intro=True.
+    """
+    fps, total_frames, split_tl, single_c, is_split_frames = _prepare_tracking_context(input_clip, mode)
+    is_landscape = target_w > target_h
+    shutter_frames = max(1, int(round(fps * 0.55)))
+    depth_frames = max(1, int(round(fps * 2.2))) if (show_depth_intro and hero_word.strip()) else 0
+    fade_tail_frames = max(1, int(round(fps * 0.9)))
+
+    need_seg = (style == "white_cutout") or (depth_frames > 0)
+    seg_model = mp.solutions.selfie_segmentation.SelfieSegmentation(model_selection=1) if need_seg else None
+    prev_alpha: list[Optional[np.ndarray]] = [None]
+
+    if style == "matte_square":
+        sq = min(target_w - int(target_w * 0.08), target_h - int(target_h * 0.16)) if not is_landscape else int(target_h * 0.80)
+        fw, fh = sq, sq
+        fx, fy = (target_w - fw) // 2, (target_h - fh) // 2
+        mask = _make_rounded_mask(fw, fh, 34)
+        cap_y = target_h // 2
+    elif style == "cinema_shutter":
+        fw = target_w if not is_landscape else int(target_w * 0.94)
+        fh = max(320, int(round(fw * 0.56)))
+        fx, fy = (target_w - fw) // 2, (target_h - fh) // 2
+        mask = np.full((fh, fw), 255, dtype=np.uint8)
+        cap_y = target_h // 2
+    elif style == "white_cutout":
+        fw = int(round(target_w * 0.92))
+        fh = int(round(fw * 0.62)) if not is_landscape else int(round(target_h * 0.78))
+        fx, fy = (target_w - fw) // 2, (target_h - fh) // 2
+        mask = _make_rounded_mask(fw, fh, 26)
+        cap_y = fy + fh // 2
+    else:  # hook_bar
+        fw = target_w
+        fh = int(round(target_h * 0.74)) if not is_landscape else target_h
+        fx, fy = 0, (target_h - fh) // 2
+        mask = np.full((fh, fw), 255, dtype=np.uint8)
+        # Feathered top & bottom edge alpha fade
+        feather_px = max(24, int(round(fh * 0.12)))
+        if not is_landscape:
+            ramp = np.linspace(0.0, 255.0, feather_px, dtype=np.float32)[:, None]
+            mask[:feather_px, :] = ramp.astype(np.uint8)
+            mask[-feather_px:, :] = ramp[::-1].astype(np.uint8)
+        cap_y = int(round(target_h * 0.66))
+
+    a_u16 = mask[:, :, None].astype(np.uint16)
+    depth_rgba = _render_depth_title_layer(fw, fh, hero_word, int(round(fh * 0.34)), assets_dir=assets_dir) if depth_frames > 0 else None
+    white_card_bg = np.full((fh, fw, 3), 255, dtype=np.uint8)
+    left_card_w = int(round(fw * 0.62))
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        if use_split and not is_landscape and style in ("matte_square", "hook_bar"):
+            hh = fh // 2
+            xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
+            xbr = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
+            inner = np.zeros((fh, fw, 3), dtype=np.uint8)
+            inner[:hh, :] = _crop_box_around(frame, lx, ly, fw, hh, max_width_frac=0.50, x_bounds=xbl)
+            inner[hh:, :] = _crop_box_around(frame, rx, ry, fw, fh - hh, max_width_frac=0.50, x_bounds=xbr)
+        elif style == "white_cutout":
+            subj_w = left_card_w
+            subj = _crop_box_around(frame, scx, scy, subj_w, fh, anchor_y=0.36)
+            fg_a, prev_alpha[0] = _extract_person_alpha_ema(seg_model, subj, prev_alpha[0])
+            inner = white_card_bg.copy()
+            fa = fg_a[:, :, None]
+            inner[:, :subj_w] = np.clip(subj.astype(np.float32) * fa + 255.0 * (1.0 - fa), 0, 255).astype(np.uint8)
+        else:
+            inner = _crop_box_around(frame, scx, scy, fw, fh, anchor_y=0.40)
+
+        if style in ("matte_square", "cinema_shutter", "hook_bar"):
+            inner = _apply_cinema_lut(inner, "moody")
+
+        # Text-Behind-Speaker depth compositing during intro 2.2s
+        if depth_rgba is not None and idx < depth_frames and seg_model is not None and style != "white_cutout":
+            fg_a, prev_alpha[0] = _extract_person_alpha_ema(seg_model, inner, prev_alpha[0])
+            behind = inner.copy()
+            _alpha_composite_rgba(behind, depth_rgba, 0, 0)
+            fa = fg_a[:, :, None]
+            inner = np.clip(inner.astype(np.float32) * fa + behind.astype(np.float32) * (1.0 - fa), 0, 255).astype(np.uint8)
+
+        # Rounded / Feathered composite onto black matte
+        canvas[fy : fy + fh, fx : fx + fw] = ((inner.astype(np.uint16) * a_u16) // 255).astype(np.uint8)
+
+        # 0.55s opening cinema shutter reveal
+        if style == "cinema_shutter" and idx < shutter_frames:
+            prog = (idx + 1) / shutter_frames
+            open_h = int(round(fh * 0.5 * prog))
+            mid_y = fy + fh // 2
+            canvas[fy : max(fy, mid_y - open_h), :] = 0
+            canvas[min(fy + fh, mid_y + open_h) : fy + fh, :] = 0
+
+        # Subtle fade-to-black tail at end for matte_square / cinema_shutter
+        if style in ("matte_square", "cinema_shutter") and total_frames > fade_tail_frames * 2:
+            rem = total_frames - 1 - idx
+            if rem < fade_tail_frames:
+                scale = max(0.0, rem / float(fade_tail_frames))
+                canvas = (canvas.astype(np.float32) * scale).astype(np.uint8)
+
+        return canvas
+
+    try:
+        _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    finally:
+        if seg_model is not None:
+            seg_model.close()
+
+    top_hdr_y = int(round(target_h * 0.115)) if style == "hook_bar" else max(48, fy // 2)
+    cap_x = (fx + int(round(fw * 0.78))) if style == "white_cutout" else (target_w // 2)
+    return output_clip, is_split_frames, fps, {
+        "y_split": cap_y,
+        "y_single": cap_y,
+        "cap_x": cap_x,
+        "top_hdr_pos": (target_w // 2, top_hdr_y),
+        "footer_pos": (target_w // 2, min(target_h - 45, fy + fh + max(32, (target_h - fy - fh) // 3))),
+    }

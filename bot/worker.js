@@ -33,13 +33,27 @@ const ST_CODE_MAP = {
   "3": "glass",
   "4": "glass_ui",
   "5": "collage",
+  "6": "retro_os",
+  "7": "debate_glow",
+  "8": "tilted_bento",
+  "9": "reaction_pip",
+  a: "neon_seam",
+  b: "matte_square",
+  c: "cinema_shutter",
+  d: "white_cutout",
+  e: "hook_bar",
 };
-const CAP_CODE_MAP = {
-  "0": "english",
-  "1": "hinglish",
-  "2": "off",
-  "3": "english_minimal",
-  "4": "hinglish_minimal",
+const CAP_LANG_MAP = { "0": "english", "1": "hinglish", "2": "off" };
+const CAP_STYLE_MAP = {
+  "0": "hormozi",
+  "1": "neon_green",
+  "2": "gold_tier",
+  "3": "red_script",
+  "4": "gold_italic",
+  "5": "red_callout",
+  "6": "burgundy_box",
+  "7": "clean_doc",
+  "8": "off",
 };
 
 const LABEL_AR = {
@@ -57,18 +71,46 @@ const LABEL_FT = {
 const LABEL_ST = {
   crop: "Full Screen Crop",
   blur: "Blur Background",
-  cards: "Light Cards",
+  cards: "Warm Editorial Cards",
   glass: "Glass Clean",
   glass_ui: "Glass + Player Bar",
   collage: "Paper Collage",
+  retro_os: "Retro OS Grid",
+  debate_glow: "Debate Glow",
+  tilted_bento: "Tilted Bento",
+  reaction_pip: "Reaction PiP",
+  neon_seam: "Neon Seam Pill",
+  matte_square: "Matte Square",
+  cinema_shutter: "Cinema Shutter",
+  white_cutout: "White Cutout Card",
+  hook_bar: "Dark Hook Bar",
 };
-const LABEL_CAP = {
-  english: "English (Hormozi)",
-  english_minimal: "English (Minimal)",
-  hinglish: "Hinglish (Hormozi)",
-  hinglish_minimal: "Hinglish (Minimal)",
-  off: "Off",
+const LABEL_CAP_STYLE = {
+  hormozi: "Hormozi Bold",
+  neon_green: "Neon Green Glow",
+  gold_tier: "Gold 2-Tier Glow",
+  red_script: "Red Script Kinetic",
+  gold_italic: "Gold + Italic Kinetic",
+  red_callout: "Red Callout + Micro",
+  burgundy_box: "Burgundy Box",
+  clean_doc: "Clean Doc Fade",
+  off: "No Captions",
 };
+const LABEL_LANG = {
+  english: "🇬🇧 English",
+  hinglish: "🇮🇳 Hinglish",
+  off: "🚫 Off",
+};
+
+function formatCaptionLabel(session) {
+  if (session.captionStyle === "off" || session.captionLang === "off") return "🚫 Off";
+  return `${LABEL_LANG[session.captionLang] || "🇬🇧 English"} • ${LABEL_CAP_STYLE[session.captionStyle] || "Hormozi Bold"}`;
+}
+
+function encodeCaptionMode(session) {
+  if (session.captionStyle === "off" || session.captionLang === "off") return "off";
+  return `${session.captionLang || "english"}:${session.captionStyle || "hormozi"}`;
+}
 
 export default {
   async fetch(request, env) {
@@ -148,7 +190,9 @@ async function handleUpdate(update, env) {
         aspectRatio: "9x16",
         faceTracking: "single",
         visualStyle: "crop",
-        captionMode: "english",
+        captionLang: "english",
+        captionStyle: "hormozi",
+        kineticExtras: "on",
       };
       await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
       await askAspectRatio(env, chatId, messageId, session);
@@ -210,12 +254,37 @@ async function handleUpdate(update, env) {
       return;
     }
 
+    if (data === "act:back_cap") {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      await askCaptions(env, chatId, messageId, session);
+      return;
+    }
+
+    if (data === "act:flip_lang") {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      session.captionLang = session.captionLang === "hinglish" ? "english" : "hinglish";
+      await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
+      await askCaptions(env, chatId, messageId, session);
+      return;
+    }
+
     if (data.startsWith("cap:")) {
       const session = await getSession(env, userId);
       if (!session) return showVideoList(env, chatId, userId, 0, messageId);
-      session.captionMode = data.slice(4);
+      session.captionStyle = data.slice(4);
       await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
-      await askConfirmation(env, chatId, messageId, session);
+      await askKineticExtras(env, chatId, messageId, session);
+      return;
+    }
+
+    if (data.startsWith("kx:")) {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      session.kineticExtras = data.slice(3);
+      await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
+      await askLaunchMode(env, chatId, messageId, session);
       return;
     }
 
@@ -229,18 +298,19 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    if (data === "act:go") {
+    if (data === "act:go_full" || data === "act:go_test" || data === "act:go") {
       const session = await getSession(env, userId);
       if (!session) return showVideoList(env, chatId, userId, 0, messageId);
-      await launchWorkflow(env, chatId, messageId, session);
+      const runMode = data === "act:go_test" ? "test" : "full";
+      await launchWorkflow(env, chatId, messageId, session, runMode);
       await env.BOT_STATE.delete(`session:${userId}`);
       return;
     }
 
     if (data.startsWith("r|")) {
       const parts = data.split("|");
-      if (parts.length === 6) {
-        const [, arC, ftC, stC, capC, fileId] = parts;
+      if (parts.length === 7) {
+        const [, arC, ftC, stC, capPair, extraPair, fileId] = parts;
         const meta = await getDriveFileMeta(env, fileId);
         const videos = await fetchRawFolderVideos(env);
         const match = videos.find((v) => v.id === fileId);
@@ -252,9 +322,11 @@ async function handleUpdate(update, env) {
           aspectRatio: AR_CODE_MAP[arC] || "9x16",
           faceTracking: FT_CODE_MAP[ftC] || "single",
           visualStyle: ST_CODE_MAP[stC] || "crop",
-          captionMode: CAP_CODE_MAP[capC] || "english",
+          captionLang: CAP_LANG_MAP[capPair[0]] || "english",
+          captionStyle: CAP_STYLE_MAP[capPair[1]] || "hormozi",
+          kineticExtras: extraPair[0] === "0" ? "off" : "on",
         };
-        await launchWorkflow(env, chatId, messageId, session);
+        await launchWorkflow(env, chatId, messageId, session, extraPair[1] === "1" ? "test" : "full");
       } else {
         await showVideoList(env, chatId, userId, 0, messageId);
       }
@@ -351,7 +423,7 @@ async function askAspectRatio(env, chatId, messageId, session) {
     chat_id: chatId,
     message_id: messageId,
     parse_mode: "HTML",
-    text: `🎬 <b>${escHtml(session.fileName)}</b>${txNote}\n\n<b>Step 1/4: Choose Aspect Ratio</b>`,
+    text: `🎬 <b>${escHtml(session.fileName)}</b>${txNote}\n\n<b>Step 1/6: Choose Aspect Ratio</b>`,
     reply_markup: {
       inline_keyboard: [
         [
@@ -376,7 +448,7 @@ async function askFaceTracking(env, chatId, messageId, session) {
     text:
       `🎬 <b>${escHtml(session.fileName)}</b>\n` +
       `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n\n` +
-      `<b>Step 2/4: Face Tracking Mode</b>`,
+      `<b>Step 2/6: Face Tracking Mode</b>`,
     reply_markup: {
       inline_keyboard: [
         [{ text: "👤 Single Active Speaker", callback_data: "ft:single" }],
@@ -398,21 +470,38 @@ async function askVisualStyle(env, chatId, messageId, session) {
       `🎬 <b>${escHtml(session.fileName)}</b>\n` +
       `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
       `👤 Face Track: <b>${LABEL_FT[session.faceTracking]}</b>\n\n` +
-      `<b>Step 3/4: Choose Style / Effect</b>`,
+      `<b>Step 3/6: Choose Style / Effect</b>`,
     reply_markup: {
       inline_keyboard: [
         [
-          { text: "🎬 Full Screen Crop", callback_data: "st:crop" },
-          { text: "🌫️ Blur Background", callback_data: "st:blur" },
+          { text: "🎬 Full Crop", callback_data: "st:crop" },
+          { text: "🌫️ Blur BG", callback_data: "st:blur" },
         ],
         [
-          { text: "🃏 Light Cards", callback_data: "st:cards" },
+          { text: "🃏 Warm Cards", callback_data: "st:cards" },
           { text: "🪩 Glass Clean", callback_data: "st:glass" },
         ],
         [
           { text: "🎛️ Glass + Bar", callback_data: "st:glass_ui" },
           { text: "📰 Paper Collage", callback_data: "st:collage" },
         ],
+        [
+          { text: "🖥️ Retro OS Grid", callback_data: "st:retro_os" },
+          { text: "⚔️ Debate Glow", callback_data: "st:debate_glow" },
+        ],
+        [
+          { text: "📐 Tilted Bento", callback_data: "st:tilted_bento" },
+          { text: "🖼️ Reaction PiP", callback_data: "st:reaction_pip" },
+        ],
+        [
+          { text: "🟣 Neon Seam", callback_data: "st:neon_seam" },
+          { text: "🎞️ Matte Square", callback_data: "st:matte_square" },
+        ],
+        [
+          { text: "🎥 Cinema Shutter", callback_data: "st:cinema_shutter" },
+          { text: "⬜ White Cutout", callback_data: "st:white_cutout" },
+        ],
+        [{ text: "⚡ Dark Hook Bar", callback_data: "st:hook_bar" }],
         [{ text: "⬅️ Back", callback_data: "act:back_ft" }],
       ],
     },
@@ -420,6 +509,7 @@ async function askVisualStyle(env, chatId, messageId, session) {
 }
 
 async function askCaptions(env, chatId, messageId, session) {
+  const curLang = session.captionLang === "hinglish" ? "🇮🇳 Hinglish (Tap to switch 🇬🇧 EN)" : "🇬🇧 English (Tap to switch 🇮🇳 HI)";
   await tgCall(env, "editMessageText", {
     chat_id: chatId,
     message_id: messageId,
@@ -429,16 +519,25 @@ async function askCaptions(env, chatId, messageId, session) {
       `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
       `👤 Face Track: <b>${LABEL_FT[session.faceTracking]}</b>\n` +
       `🎨 Style: <b>${LABEL_ST[session.visualStyle]}</b>\n\n` +
-      `<b>Step 4/4: Caption Style / Language</b>`,
+      `<b>Step 4/6: Caption & Kinetic Typography</b>`,
     reply_markup: {
       inline_keyboard: [
+        [{ text: `🌐 Lang: ${curLang}`, callback_data: "act:flip_lang" }],
         [
-          { text: "🇬🇧 EN Hormozi", callback_data: "cap:english" },
-          { text: "🇬🇧 EN Minimal", callback_data: "cap:english_minimal" },
+          { text: "🔥 Hormozi Bold", callback_data: "cap:hormozi" },
+          { text: "✨ Neon Green Glow", callback_data: "cap:neon_green" },
         ],
         [
-          { text: "🇮🇳 HI Hormozi", callback_data: "cap:hinglish" },
-          { text: "🇮🇳 HI Minimal", callback_data: "cap:hinglish_minimal" },
+          { text: "🥇 Gold 2-Tier Glow", callback_data: "cap:gold_tier" },
+          { text: "🎭 Red Script Kinetic", callback_data: "cap:red_script" },
+        ],
+        [
+          { text: "🎨 Gold + Italic Kinetic", callback_data: "cap:gold_italic" },
+          { text: "🎯 Red Callout + Micro", callback_data: "cap:red_callout" },
+        ],
+        [
+          { text: "🟥 Burgundy Box", callback_data: "cap:burgundy_box" },
+          { text: "🕊️ Clean Doc Fade", callback_data: "cap:clean_doc" },
         ],
         [{ text: "🚫 No Captions", callback_data: "cap:off" }],
         [{ text: "⬅️ Back", callback_data: "act:back_st" }],
@@ -447,26 +546,49 @@ async function askCaptions(env, chatId, messageId, session) {
   });
 }
 
-async function askConfirmation(env, chatId, messageId, session) {
+async function askKineticExtras(env, chatId, messageId, session) {
+  await tgCall(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    parse_mode: "HTML",
+    text:
+      `🎬 <b>${escHtml(session.fileName)}</b>\n` +
+      `📐 ${LABEL_AR[session.aspectRatio]} | 👤 ${LABEL_FT[session.faceTracking]}\n` +
+      `🎨 ${LABEL_ST[session.visualStyle]} | 💬 ${formatCaptionLabel(session)}\n\n` +
+      `<b>Step 5/6: Depth Intro & Quote Outro?</b>`,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "🎭 Depth Text-Behind-Speaker + Quote Outro ON", callback_data: "kx:on" }],
+        [{ text: "⚡ Standard Clean (Extras OFF)", callback_data: "kx:off" }],
+        [{ text: "⬅️ Back", callback_data: "act:back_cap" }],
+      ],
+    },
+  });
+}
+
+async function askLaunchMode(env, chatId, messageId, session) {
   const txLine = session.transcriptName
     ? `📝 Transcript: <code>${escHtml(session.transcriptName)}</code>`
     : `🎙️ Transcript: Auto via Groq Whisper`;
+  const kxLabel = session.kineticExtras === "off" ? "Standard Clean" : "Depth Intro + Quote Outro ON";
 
   await tgCall(env, "editMessageText", {
     chat_id: chatId,
     message_id: messageId,
     parse_mode: "HTML",
     text:
-      `✅ <b>Ready to Process</b>\n\n` +
-      `🎬 Video: <code>${escHtml(session.fileName)}</code>\n` +
+      `🎬 <b>${escHtml(session.fileName)}</b>\n` +
       `${txLine}\n` +
-      `📐 Aspect Ratio: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
-      `👤 Face Tracking: <b>${LABEL_FT[session.faceTracking]}</b>\n` +
-      `🎨 Style / Effect: <b>${LABEL_ST[session.visualStyle]}</b>\n` +
-      `💬 Captions: <b>${LABEL_CAP[session.captionMode]}</b>`,
+      `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
+      `👤 Track: <b>${LABEL_FT[session.faceTracking]}</b>\n` +
+      `🎨 Style: <b>${LABEL_ST[session.visualStyle]}</b>\n` +
+      `💬 Captions: <b>${formatCaptionLabel(session)}</b>\n` +
+      `🎭 Extras: <b>${kxLabel}</b>\n\n` +
+      `<b>Step 6/6: Choose Run Mode</b>`,
     reply_markup: {
       inline_keyboard: [
-        [{ text: "🚀 Start Processing", callback_data: "act:go" }],
+        [{ text: "🚀 Start Full Run (All Shorts + Move to Processed)", callback_data: "act:go_full" }],
+        [{ text: "⚡ Quick Test Run (1 Short Only, Keep in Raw)", callback_data: "act:go_test" }],
         [
           { text: "⬅️ Change Settings", callback_data: "act:back_ar" },
           { text: "❌ Cancel", callback_data: "act:cancel" },
@@ -476,9 +598,10 @@ async function askConfirmation(env, chatId, messageId, session) {
   });
 }
 
-async function launchWorkflow(env, chatId, messageId, session) {
+async function launchWorkflow(env, chatId, messageId, session, runMode = "full") {
   const branch = env.GH_BRANCH || "main";
   const url = `https://api.github.com/repos/${env.GH_REPO}/actions/workflows/process_video.yml/dispatches`;
+  const capMode = encodeCaptionMode(session);
 
   const ghResp = await fetch(url, {
     method: "POST",
@@ -495,11 +618,12 @@ async function launchWorkflow(env, chatId, messageId, session) {
         file_id: session.fileId,
         file_name: session.fileName,
         transcript_id: session.transcriptId || "",
-        transcript_name: session.transcriptName || "",
         aspect_ratio: session.aspectRatio,
         face_tracking: session.faceTracking,
         visual_style: session.visualStyle || "crop",
-        caption_mode: session.captionMode,
+        caption_mode: capMode,
+        kinetic_extras: session.kineticExtras || "on",
+        run_mode: runMode,
         chat_id: String(chatId),
       },
     }),
@@ -516,17 +640,18 @@ async function launchWorkflow(env, chatId, messageId, session) {
     return;
   }
 
+  const runBadge = runMode === "test" ? "⚡ <b>Quick Test Run Triggered!</b> (1 Short only, Drive untouched)" : "🚀 <b>Full Workflow Triggered!</b>";
   await tgCall(env, "editMessageText", {
     chat_id: chatId,
     message_id: messageId,
     parse_mode: "HTML",
     disable_web_page_preview: true,
     text:
-      `🚀 <b>Workflow Triggered!</b>\n` +
+      `${runBadge}\n` +
       `🎬 Video: <code>${escHtml(session.fileName)}</code>\n` +
-      `📐 ${LABEL_AR[session.aspectRatio]} | 👤 ${LABEL_FT[session.faceTracking]} | 🎨 ${LABEL_ST[session.visualStyle]} | 💬 ${LABEL_CAP[session.captionMode]}\n\n` +
+      `📐 ${LABEL_AR[session.aspectRatio]} | 👤 ${LABEL_FT[session.faceTracking]} | 🎨 ${LABEL_ST[session.visualStyle]} | 💬 ${formatCaptionLabel(session)}\n\n` +
       `🔗 <a href="https://github.com/${env.GH_REPO}/actions">Track Live Progress on GitHub Actions</a>\n` +
-      `You'll receive finished Shorts + <code>metadata.txt</code> right here when done.`,
+      `You'll receive finished output right here when done.`,
   });
 }
 
