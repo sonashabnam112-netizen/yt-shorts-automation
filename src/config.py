@@ -28,6 +28,7 @@ ASPECT_RATIOS: dict[str, AspectSpec] = {
     "9x16_cards": AspectSpec(1080, 1920, "9:16 Vertical"),
     "9x16_glass": AspectSpec(1080, 1920, "9:16 Vertical"),
     "9x16_glass_ui": AspectSpec(1080, 1920, "9:16 Vertical"),
+    "9x16_collage": AspectSpec(1080, 1920, "9:16 Vertical"),
 }
 
 VISUAL_STYLES: dict[str, str] = {
@@ -36,6 +37,7 @@ VISUAL_STYLES: dict[str, str] = {
     "cards": "Light Cards",
     "glass": "Glass Clean",
     "glass_ui": "Glass + Player Bar",
+    "collage": "Paper Collage",
 }
 
 
@@ -47,6 +49,7 @@ def resolve_aspect_and_style(aspect_ratio: str, visual_style: str = "") -> tuple
         "9x16_cards": ("9x16", "cards"),
         "9x16_glass": ("9x16", "glass"),
         "9x16_glass_ui": ("9x16", "glass_ui"),
+        "9x16_collage": ("9x16", "collage"),
     }
     ar = (aspect_ratio or "9x16").strip()
     st = (visual_style or "").strip()
@@ -182,6 +185,26 @@ EDITING_PRESETS: dict[str, EditingPreset] = {
         watermark_text="",
         uppercase_captions=True,
         active_pop_scale=108,
+        bold_base=True,
+        enable_loudnorm=True,
+    ),
+    "collage_ink": EditingPreset(
+        name="collage_ink",
+        font_name="DejaVu Sans",
+        font_size=62,
+        primary_color_ass="&H00161414&",    # Rich Ink Black (#141416 in BGR)
+        highlight_color_ass="&H00E04F1A&",  # Cobalt Ink Blue (#1A4FE0 in BGR)
+        outline_color_ass="&H00E6F0F4&",
+        outline_width=0,
+        shadow_depth=0,
+        words_per_caption_group=3,
+        caption_margin_v=0,
+        show_hook_banner=False,
+        hook_duration_sec=3.0,
+        bg_music_volume=0.0,
+        watermark_text="",
+        uppercase_captions=True,
+        active_pop_scale=110,
         bold_base=True,
         enable_loudnorm=True,
     ),

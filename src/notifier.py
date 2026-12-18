@@ -18,7 +18,7 @@ AR_SHORT_CODE = {
     "16x9": "3",
 }
 FT_SHORT_CODE = {"single": "0", "split": "1", "off": "2", "fixed_split": "3"}
-ST_SHORT_CODE = {"crop": "0", "blur": "1", "cards": "2", "glass": "3", "glass_ui": "4"}
+ST_SHORT_CODE = {"crop": "0", "blur": "1", "cards": "2", "glass": "3", "glass_ui": "4", "collage": "5"}
 CAP_SHORT_CODE = {
     "english": "0",
     "hinglish": "1",

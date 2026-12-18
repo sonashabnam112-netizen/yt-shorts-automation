@@ -53,6 +53,7 @@ on:
           - "cards"
           - "glass"
           - "glass_ui"
+          - "collage"
       caption_mode:
         description: Caption style/language
         required: true

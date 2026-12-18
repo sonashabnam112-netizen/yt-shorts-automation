@@ -47,9 +47,13 @@ def generate_ass_subtitles(
     glass_duration_sec: float = 0.0,
     glass_hdr_pos: tuple[int, int] = (562, 162),
     glass_timer_pos: tuple[int, int] = (760, 1747),
+    collage_header: str = "",
+    collage_duration_sec: float = 0.0,
+    collage_hdr_pos: tuple[int, int] = (540, 180),
 ) -> Path:
     scale_factor = width / 1080.0
     cap_font_size = max(34, int(round(preset.font_size * scale_factor)))
+    collage_hdr_size = max(46, int(round(82 * (height / 1920.0) if height >= width else 64 * scale_factor)))
     base_margin = preset.caption_margin_v if margin_v_override is None else margin_v_override
     cap_margin_v = 0 if alignment == 5 else max(60, int(round(base_margin * (height / 1920.0))))
     hook_font_size = max(32, int(round(52 * scale_factor)))
@@ -69,11 +73,22 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Caption,{preset.font_name},{cap_font_size},{preset.primary_color_ass},&H000000FF,{preset.outline_color_ass},{back_colour},{bold_flag},0,0,0,100,100,0,0,1,{preset.outline_width},{preset.shadow_depth},{alignment},70,70,{cap_margin_v},1
 Style: Hook,{preset.font_name},{hook_font_size},&H00000000,&H000000FF,&H0000FFFF,&H0000FFFF,-1,0,0,0,100,100,0,0,3,18,0,8,70,70,{hook_margin_v},1
 Style: GlassUI,Noto Sans,29,&H00F8F8FA&,&H000000FF,&H00000000&,&H00000000&,-1,0,0,0,100,100,1.2,0,1,0,0,5,10,10,0,1
+Style: CollageHdr,DejaVu Sans,{collage_hdr_size},&H00161414&,&H000000FF,&H00E6F0F4&,&H00000000&,-1,0,0,0,86,100,2.0,0,1,0,0,5,30,30,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events: list[str] = []
+
+    if collage_duration_sec > 0.0 and collage_header.strip():
+        chx, chy = collage_hdr_pos
+        words_hdr = collage_header.strip().upper().split()[:4]
+        clean_col_hdr = " ".join(words_hdr)
+        if len(clean_col_hdr) > 24:
+            clean_col_hdr = textwrap.shorten(clean_col_hdr, width=24, placeholder="") or clean_col_hdr[:24]
+        events.append(
+            f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(collage_duration_sec)},CollageHdr,,0,0,0,,{{\\an5\\pos({chx},{chy})}}{_esc_ass(clean_col_hdr)}"
+        )
 
     if glass_duration_sec > 0.0:
         hx, hy = glass_hdr_pos

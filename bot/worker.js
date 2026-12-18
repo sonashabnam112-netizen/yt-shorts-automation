@@ -32,6 +32,7 @@ const ST_CODE_MAP = {
   "2": "cards",
   "3": "glass",
   "4": "glass_ui",
+  "5": "collage",
 };
 const CAP_CODE_MAP = {
   "0": "english",
@@ -59,6 +60,7 @@ const LABEL_ST = {
   cards: "Light Cards",
   glass: "Glass Clean",
   glass_ui: "Glass + Player Bar",
+  collage: "Paper Collage",
 };
 const LABEL_CAP = {
   english: "English (Hormozi)",
@@ -407,7 +409,10 @@ async function askVisualStyle(env, chatId, messageId, session) {
           { text: "🃏 Light Cards", callback_data: "st:cards" },
           { text: "🪩 Glass Clean", callback_data: "st:glass" },
         ],
-        [{ text: "🎛️ Glass + Top Pill & Progress Bar", callback_data: "st:glass_ui" }],
+        [
+          { text: "🎛️ Glass + Bar", callback_data: "st:glass_ui" },
+          { text: "📰 Paper Collage", callback_data: "st:collage" },
+        ],
         [{ text: "⬅️ Back", callback_data: "act:back_ft" }],
       ],
     },

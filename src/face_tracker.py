@@ -821,3 +821,349 @@ def render_glass_layout(
         "timer_pos": (bar_x1 + 92, bot_y + bot_h // 2),
     }
     return output_clip, is_split_frames, fps, layout_meta
+
+
+def _to_editorial_bw(bgr: np.ndarray) -> np.ndarray:
+    """Convert speaker cutout to punchy magazine-style high-contrast B&W."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    # Soft S-curve + lifted midtones so faces pop cleanly against dark podcast studios
+    graded = np.clip((gray - 124.0) * 1.18 + 128.0, 4.0, 252.0).astype(np.uint8)
+    return cv2.cvtColor(graded, cv2.COLOR_GRAY2BGR)
+
+
+def _torn_rect_pts(x0: int, y0: int, rw: int, rh: int, rng: np.random.Generator, jag: int = 12) -> np.ndarray:
+    """Generate faceted hand-ripped paper polygon points around a rectangle."""
+    pts: list[list[int]] = []
+    steps_x = max(6, rw // 65)
+    steps_y = max(6, rh // 65)
+    for i in range(steps_x):
+        t = i / steps_x
+        pts.append([int(x0 + rw * t), int(y0 + rng.integers(-jag, jag + 1))])
+    for i in range(steps_y):
+        t = i / steps_y
+        pts.append([int(x0 + rw + rng.integers(-jag, jag + 1)), int(y0 + rh * t)])
+    for i in range(steps_x):
+        t = i / steps_x
+        pts.append([int(x0 + rw * (1.0 - t)), int(y0 + rh + rng.integers(-jag, jag + 1))])
+    for i in range(steps_y):
+        t = i / steps_y
+        pts.append([int(x0 + rng.integers(-jag, jag + 1)), int(y0 + rh * (1.0 - t))])
+    return np.array(pts, dtype=np.int32)
+
+
+def _draw_dry_brush_rgba(
+    w: int,
+    h: int,
+    p0: tuple[int, int],
+    p1: tuple[int, int],
+    thickness: int,
+    color_bgr: tuple[int, int, int],
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Render rough textured paint brush stroke onto RGBA layer."""
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    length = max(1.0, float(np.hypot(dx, dy)))
+    nx, ny = -dy / length, dx / length
+
+    # Layer overlapping bristles for natural dry-edge paint streaks
+    for _ in range(16):
+        off = float(rng.uniform(-thickness * 0.42, thickness * 0.42))
+        s0 = (int(p0[0] + nx * off + rng.integers(-6, 7)), int(p0[1] + ny * off + rng.integers(-4, 5)))
+        s1 = (int(p1[0] + nx * off + rng.integers(-6, 7)), int(p1[1] + ny * off + rng.integers(-4, 5)))
+        bt = max(3, int(thickness * rng.uniform(0.18, 0.34)))
+        alpha = int(rng.integers(140, 235))
+        mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.line(mask, s0, s1, 255, bt, cv2.LINE_AA)
+        # Dry speckles along bristle ends
+        m_idx = mask > 0
+        rgba[m_idx, 0:3] = color_bgr
+        rgba[m_idx, 3] = np.maximum(rgba[m_idx, 3], alpha)
+    return rgba
+
+
+def _draw_ink_arrow(
+    canvas: np.ndarray,
+    p0: tuple[int, int],
+    p1: tuple[int, int],
+    thickness: int,
+    rng: np.random.Generator,
+) -> None:
+    """Draw a sketchy hand-drawn black ink arrow pointing from p0 -> p1."""
+    ink = (22, 20, 22)
+    mid = (
+        (p0[0] + p1[0]) // 2 + int(rng.integers(-4, 5)),
+        (p0[1] + p1[1]) // 2 + int(rng.integers(-4, 5)),
+    )
+    cv2.line(canvas, p0, mid, ink, thickness, cv2.LINE_AA)
+    cv2.line(canvas, mid, p1, ink, max(2, thickness - 1), cv2.LINE_AA)
+
+    ang = float(np.arctan2(p0[1] - p1[1], p0[0] - p1[0]))
+    head_len = max(18, thickness * 5)
+    for spread in (0.48, -0.52):
+        hx = int(p1[0] + head_len * np.cos(ang + spread))
+        hy = int(p1[1] + head_len * np.sin(ang + spread))
+        cv2.line(canvas, p1, (hx, hy), ink, thickness, cv2.LINE_AA)
+
+
+def _draw_ink_splatters(canvas: np.ndarray, w: int, h: int, rng: np.random.Generator) -> None:
+    """Scatter subtle editorial ink splatters in header/footer corners."""
+    ink = (24, 22, 24)
+    zones = [
+        (int(w * 0.05), int(w * 0.30), int(h * 0.14), int(h * 0.25)),
+        (int(w * 0.72), int(w * 0.95), int(h * 0.14), int(h * 0.26)),
+        (int(w * 0.05), int(w * 0.30), int(h * 0.76), int(h * 0.87)),
+        (int(w * 0.72), int(w * 0.95), int(h * 0.75), int(h * 0.87)),
+    ]
+    for zx0, zx1, zy0, zy1 in zones:
+        for _ in range(18):
+            sx = int(rng.integers(zx0, max(zx0 + 2, zx1)))
+            sy = int(rng.integers(zy0, max(zy0 + 2, zy1)))
+            r = int(rng.choice([1, 1, 2, 2, 3, 4]))
+            cv2.circle(canvas, (sx, sy), r, ink, -1, cv2.LINE_AA)
+        # Short dry ink flick line
+        lx = int(rng.integers(zx0, max(zx0 + 2, zx1)))
+        ly = int(rng.integers(zy0, max(zy0 + 2, zy1)))
+        cv2.line(
+            canvas,
+            (lx, ly),
+            (lx + int(rng.integers(-28, 29)), ly + int(rng.integers(-14, 15))),
+            ink,
+            2,
+            cv2.LINE_AA,
+        )
+
+
+def _make_collage_paper_bg(w: int, h: int, seed: int) -> np.ndarray:
+    """Build textured cream vintage paper background with subtle grain."""
+    rng = np.random.default_rng(seed)
+    base = np.full((h, w, 3), (232, 240, 244), dtype=np.float32)  # #F4F0E8 in BGR
+    coarse = rng.normal(0.0, 4.5, (max(16, h // 12), max(16, w // 12), 1)).astype(np.float32)
+    coarse = cv2.resize(coarse, (w, h), interpolation=cv2.INTER_CUBIC)
+    fine = rng.normal(0.0, 2.5, (h, w, 1)).astype(np.float32)
+    paper = np.clip(base + coarse[:, :, None] + fine, 212.0, 250.0).astype(np.uint8)
+    _draw_ink_splatters(paper, w, h, rng)
+    return paper
+
+
+def render_collage_layout(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    mode: str,
+) -> tuple[Path, list[bool], float, dict]:
+    """Render Torn-Paper Editorial Zine Collage layout across any aspect ratio."""
+    fps, total_frames = _probe_video_meta(input_clip)
+
+    split_timeline: list[dict] = []
+    single_centers: list[float] = []
+    if mode == "split":
+        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+    elif mode == "single":
+        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+
+    is_split_frames = [
+        True
+        if mode == "fixed_split"
+        else (mode == "split" and bool(split_timeline) and st["mode"] == "split")
+        for st in (split_timeline if split_timeline else [{"mode": "single"}] * max(total_frames, 1))
+    ]
+
+    is_landscape = target_w > target_h
+    wiggle_variants = 4
+    wiggle_step = max(4, int(round(fps / 6.0)))  # ~6fps stop-motion collage wiggle
+
+    # Color palette (BGR) matching editorial zine style
+    col_grey_paper = (194, 198, 200)
+    col_yellow_paper = (20, 200, 246)
+    col_rim_paper = (228, 236, 240)
+    col_blue_paint = (218, 86, 28)
+    col_red_paint = (44, 40, 214)
+
+    if is_landscape:
+        top_hdr_y = int(round(target_h * 0.085))
+        cap_y = int(round(target_h * 0.905))
+        # Split horizontal slots + large centered single cutout
+        sp_w = int(round(target_w * 0.37))
+        sp_h = int(round(target_h * 0.61))
+        sp_y = int(round(target_h * 0.175))
+        sp_l_x = int(round(target_w * 0.105))
+        sp_r_x = target_w - sp_l_x - sp_w
+
+        sg_w = int(round(target_w * 0.56))
+        sg_h = int(round(target_h * 0.63))
+        sg_x = (target_w - sg_w) // 2
+        sg_y = int(round(target_h * 0.165))
+    else:
+        top_hdr_y = int(round(target_h * 0.095))
+        cap_y = int(round(target_h * 0.895))
+        sp_w = int(round(target_w * 0.68))
+        sp_h = int(round(target_h * 0.29))
+        sp_x = (target_w - sp_w) // 2
+        sp_top_y = int(round(target_h * 0.18))
+        sp_bot_y = int(round(target_h * 0.51))
+
+        sg_w = int(round(target_w * 0.72))
+        sg_h = int(round(target_h * 0.55))
+        sg_x = (target_w - sg_w) // 2
+        sg_y = int(round(target_h * 0.205))
+
+    def _build_cutout_mask(cw: int, ch: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+        pad = 10
+        poly = _torn_rect_pts(pad, pad, cw - 2 * pad, ch - 2 * pad, rng, jag=9)
+        mask = np.zeros((ch, cw), dtype=np.uint8)
+        cv2.fillPoly(mask, [poly], 255)
+        rim = cv2.dilate(mask, np.ones((7, 7), np.uint8))
+        rim_ring = cv2.subtract(rim, mask)
+        return mask, rim_ring
+
+    def _paste_torn(canvas: np.ndarray, crop: np.ndarray, px: int, py: int, mask: np.ndarray, rim: np.ndarray) -> None:
+        ch, cw = crop.shape[:2]
+        roi = canvas[py : py + ch, px : px + cw]
+        # Subtle grey backing shadow offset
+        roi[rim > 0] = col_rim_paper
+        m_a = (mask > 0)[:, :, None]
+        canvas[py : py + ch, px : px + cw] = np.where(m_a, crop, roi)
+
+    # Pre-build 4 stop-motion variants for split & single layouts (fast O(1) lookup per frame)
+    split_bgs: list[np.ndarray] = []
+    single_bgs: list[np.ndarray] = []
+    split_fg_overlays: list[np.ndarray] = []
+    single_fg_overlays: list[np.ndarray] = []
+    sp_masks_a: list[tuple[np.ndarray, np.ndarray]] = []
+    sp_masks_b: list[tuple[np.ndarray, np.ndarray]] = []
+    sg_masks: list[tuple[np.ndarray, np.ndarray]] = []
+
+    for v in range(wiggle_variants):
+        rng = np.random.default_rng(700 + v * 37)
+        base_paper = _make_collage_paper_bg(target_w, target_h, seed=900 + v * 19)
+
+        # --- Split Variant ---
+        bg_sp = base_paper.copy()
+        fg_sp = np.zeros((target_h, target_w, 4), dtype=np.uint8)
+        if is_landscape:
+            g1 = _torn_rect_pts(sp_l_x - 14, sp_y - 12, sp_w + 26, sp_h + 24, rng, jag=13)
+            g2 = _torn_rect_pts(sp_r_x - 12, sp_y - 12, sp_w + 26, sp_h + 24, rng, jag=13)
+            cv2.fillPoly(bg_sp, [g1, g2], col_grey_paper)
+            # Center yellow torn strip bridging left & right cutouts
+            y_poly = _torn_rect_pts(target_w // 2 - int(target_w * 0.06), int(sp_y + sp_h * 0.12), int(target_w * 0.12), int(sp_h * 0.76), rng, jag=14)
+            cv2.fillPoly(fg_sp, [y_poly], (*col_yellow_paper, 245))
+            _draw_ink_arrow(bg_sp, (sp_l_x - 58, sp_y + 70), (sp_l_x + 4, sp_y + 100), 5, rng)
+            _draw_ink_arrow(bg_sp, (sp_r_x + sp_w + 58, sp_y + sp_h - 70), (sp_r_x + sp_w - 4, sp_y + sp_h - 100), 5, rng)
+            b1 = _draw_dry_brush_rgba(target_w, target_h, (sp_l_x - 45, sp_y + sp_h - 40), (sp_l_x + 80, sp_y + sp_h - 80), 46, col_blue_paint, rng)
+            r1 = _draw_dry_brush_rgba(target_w, target_h, (sp_r_x + sp_w - 80, sp_y + 55), (sp_r_x + sp_w + 48, sp_y + 20), 44, col_red_paint, rng)
+            for ov in (b1, r1):
+                m = ov[:, :, 3] > 0
+                fg_sp[m] = ov[m]
+        else:
+            g_top = _torn_rect_pts(sp_x - 16, sp_top_y - 12, sp_w + 32, sp_h + 24, rng, jag=14)
+            g_bot = _torn_rect_pts(sp_x - 16, sp_bot_y - 12, sp_w + 32, sp_h + 24, rng, jag=14)
+            cv2.fillPoly(bg_sp, [g_top, g_bot], col_grey_paper)
+            # Bold yellow torn paper center accent overlapping seam
+            y_poly = _torn_rect_pts(
+                sp_x + int(sp_w * 0.14),
+                sp_top_y + sp_h - int(target_h * 0.042),
+                int(sp_w * 0.72),
+                int(target_h * 0.115),
+                rng,
+                jag=16,
+            )
+            cv2.fillPoly(fg_sp, [y_poly], (*col_yellow_paper, 242))
+
+            # Blue & Red dry-brush paint strokes peeking over torn margins
+            stroke_specs = [
+                ((sp_x + sp_w - 60, sp_top_y + int(sp_h * 0.56)), (sp_x + sp_w + 78, sp_top_y + int(sp_h * 0.45)), col_blue_paint),
+                ((sp_x - 74, sp_bot_y + int(sp_h * 0.14)), (sp_x + 70, sp_bot_y + int(sp_h * 0.04)), col_blue_paint),
+                ((sp_x - 84, sp_bot_y + int(sp_h * 0.25)), (sp_x + 56, sp_bot_y + int(sp_h * 0.15)), col_red_paint),
+                ((sp_x + sp_w - 50, sp_bot_y + int(sp_h * 0.06)), (sp_x + sp_w + 88, sp_bot_y - int(sp_h * 0.03)), col_blue_paint),
+                ((sp_x + sp_w - 36, sp_bot_y + int(sp_h * 0.17)), (sp_x + sp_w + 96, sp_bot_y + int(sp_h * 0.09)), col_red_paint),
+            ]
+            for p0, p1, col in stroke_specs:
+                st_ov = _draw_dry_brush_rgba(target_w, target_h, p0, p1, max(28, int(target_w * 0.038)), col, rng)
+                m = st_ov[:, :, 3] > 0
+                fg_sp[m] = st_ov[m]
+
+            # Sketchy black ink arrows pointing inward at both speakers
+            _draw_ink_arrow(bg_sp, (sp_x - 84, sp_top_y + int(sp_h * 0.25)), (sp_x + 10, sp_top_y + int(sp_h * 0.34)), 5, rng)
+            _draw_ink_arrow(bg_sp, (sp_x + sp_w + 76, sp_top_y + int(sp_h * 0.12)), (sp_x + sp_w - 14, sp_top_y + int(sp_h * 0.27)), 5, rng)
+            _draw_ink_arrow(bg_sp, (sp_x - 76, sp_bot_y + int(sp_h * 0.68)), (sp_x + 14, sp_bot_y + int(sp_h * 0.56)), 5, rng)
+            _draw_ink_arrow(bg_sp, (sp_x + sp_w + 74, sp_bot_y + int(sp_h * 0.78)), (sp_x + sp_w - 10, sp_bot_y + int(sp_h * 0.64)), 5, rng)
+
+        split_bgs.append(bg_sp)
+        split_fg_overlays.append(fg_sp)
+        sp_masks_a.append(_build_cutout_mask(sp_w, sp_h, rng))
+        sp_masks_b.append(_build_cutout_mask(sp_w, sp_h, rng))
+
+        # --- Single Variant ---
+        bg_sg = base_paper.copy()
+        fg_sg = np.zeros((target_h, target_w, 4), dtype=np.uint8)
+        g_sg = _torn_rect_pts(sg_x - 18, sg_y - 16, sg_w + 36, sg_h + 32, rng, jag=15)
+        y_sg = _torn_rect_pts(sg_x + int(sg_w * 0.08), sg_y + sg_h - int(target_h * 0.055), int(sg_w * 0.84), int(target_h * 0.115), rng, jag=16)
+        cv2.fillPoly(bg_sg, [g_sg], col_grey_paper)
+        cv2.fillPoly(bg_sg, [y_sg], col_yellow_paper)
+
+        s1 = _draw_dry_brush_rgba(target_w, target_h, (sg_x - 68, sg_y + int(sg_h * 0.74)), (sg_x + 74, sg_y + int(sg_h * 0.66)), max(30, int(target_w * 0.04)), col_blue_paint, rng)
+        s2 = _draw_dry_brush_rgba(target_w, target_h, (sg_x - 78, sg_y + int(sg_h * 0.84)), (sg_x + 58, sg_y + int(sg_h * 0.77)), max(30, int(target_w * 0.04)), col_red_paint, rng)
+        s3 = _draw_dry_brush_rgba(target_w, target_h, (sg_x + sg_w - 64, sg_y + int(sg_h * 0.25)), (sg_x + sg_w + 72, sg_y + int(sg_h * 0.16)), max(30, int(target_w * 0.04)), col_blue_paint, rng)
+        s4 = _draw_dry_brush_rgba(target_w, target_h, (sg_x + sg_w - 50, sg_y + int(sg_h * 0.35)), (sg_x + sg_w + 84, sg_y + int(sg_h * 0.27)), max(30, int(target_w * 0.04)), col_red_paint, rng)
+        for st_ov in (s1, s2, s3, s4):
+            m = st_ov[:, :, 3] > 0
+            fg_sg[m] = st_ov[m]
+
+        _draw_ink_arrow(bg_sg, (sg_x - 78, sg_y + int(sg_h * 0.26)), (sg_x + 12, sg_y + int(sg_h * 0.36)), 5, rng)
+        _draw_ink_arrow(bg_sg, (sg_x + sg_w + 76, sg_y + int(sg_h * 0.68)), (sg_x + sg_w - 10, sg_y + int(sg_h * 0.56)), 5, rng)
+
+        single_bgs.append(bg_sg)
+        single_fg_overlays.append(fg_sg)
+        sg_masks.append(_build_cutout_mask(sg_w, sg_h, rng))
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        v = (idx // wiggle_step) % wiggle_variants
+        use_split = False
+        lx, ly, rx, ry = 0.25, 0.44, 0.75, 0.44
+        scx, scy = 0.5, 0.44
+
+        if mode == "fixed_split":
+            use_split = True
+        elif mode == "split" and split_timeline:
+            st = split_timeline[idx] if idx < len(split_timeline) else split_timeline[-1]
+            if st["mode"] == "split":
+                use_split = True
+                lx, ly, rx, ry = st["lx"], st["ly"], st["rx"], st["ry"]
+            else:
+                scx, scy = st["cx"], st["cy"]
+        elif mode == "single" and single_centers:
+            scx = single_centers[idx] if idx < len(single_centers) else single_centers[-1]
+
+        if use_split:
+            canvas = split_bgs[v].copy()
+            x_b_l = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
+            x_b_r = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
+            crop_a = _to_editorial_bw(_crop_box_around(frame, lx, ly, sp_w, sp_h, max_width_frac=0.50, x_bounds=x_b_l, anchor_y=0.38))
+            crop_b = _to_editorial_bw(_crop_box_around(frame, rx, ry, sp_w, sp_h, max_width_frac=0.50, x_bounds=x_b_r, anchor_y=0.38))
+            ma, ra = sp_masks_a[v]
+            mb, rb = sp_masks_b[v]
+            if is_landscape:
+                _paste_torn(canvas, crop_a, sp_l_x, sp_y, ma, ra)
+                _paste_torn(canvas, crop_b, sp_r_x, sp_y, mb, rb)
+            else:
+                _paste_torn(canvas, crop_a, sp_x, sp_top_y, ma, ra)
+                _paste_torn(canvas, crop_b, sp_x, sp_bot_y, mb, rb)
+            _alpha_composite_rgba(canvas, split_fg_overlays[v], 0, 0)
+            return canvas
+
+        canvas = single_bgs[v].copy()
+        crop_s = _to_editorial_bw(_crop_box_around(frame, scx, scy, sg_w, sg_h, anchor_y=0.35))
+        ms, rs = sg_masks[v]
+        _paste_torn(canvas, crop_s, sg_x, sg_y, ms, rs)
+        _alpha_composite_rgba(canvas, single_fg_overlays[v], 0, 0)
+        return canvas
+
+    _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
+    layout_meta = {
+        "top_hdr_pos": (target_w // 2, top_hdr_y),
+        "cap_y": cap_y,
+    }
+    return output_clip, is_split_frames, fps, layout_meta

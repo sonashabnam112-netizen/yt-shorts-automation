@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -16,7 +17,12 @@ from src.config import (
     parse_caption_mode,
     resolve_aspect_and_style,
 )
-from src.face_tracker import render_card_layout, render_glass_layout, render_tracked_crop
+from src.face_tracker import (
+    render_card_layout,
+    render_collage_layout,
+    render_glass_layout,
+    render_tracked_crop,
+)
 from src.transcriber import (
     TranscriptResult,
     get_clip_caption_words,
@@ -309,11 +315,15 @@ def render_short_clip(
     """End-to-end rendering of a single ViralClip."""
     aspect_ratio, visual_style = resolve_aspect_and_style(aspect_ratio, visual_style)
     is_glass = visual_style in ("glass", "glass_ui")
+    is_collage = visual_style == "collage"
     show_glass_player = visual_style == "glass_ui"
 
     caption_lang, caption_style = parse_caption_mode(caption_mode)
     if is_glass:
         preset = EDITING_PRESETS["minimal_dark" if caption_style == "minimal" else "glass_neon"]
+    elif is_collage:
+        base_col = EDITING_PRESETS["collage_ink"]
+        preset = replace(base_col, uppercase_captions=False, active_pop_scale=104) if caption_style == "minimal" else base_col
     elif caption_style == "minimal":
         preset = EDITING_PRESETS["minimal_light" if visual_style == "cards" else "minimal_dark"]
     else:
@@ -339,6 +349,10 @@ def render_short_clip(
         _, card_is_split, card_fps, layout_meta = render_glass_layout(
             raw_cut, reframed, spec.width, spec.height, face_tracking, show_player_ui=show_glass_player
         )
+    elif is_collage:
+        _, card_is_split, card_fps, layout_meta = render_collage_layout(
+            raw_cut, reframed, spec.width, spec.height, face_tracking
+        )
     elif visual_style == "cards":
         _, card_is_split, card_fps, layout_meta = render_card_layout(
             raw_cut, reframed, spec.width, spec.height, face_tracking
@@ -348,9 +362,9 @@ def render_short_clip(
     else:
         _apply_ffmpeg_aspect(raw_cut, reframed, aspect_ratio, visual_style, spec.width, spec.height)
 
-    # 3. Captions + Glass UI Overlay + Final Export
+    # 3. Captions + Glass/Collage UI Overlay + Final Export
     ass_path: Optional[Path] = None
-    if caption_lang != "off" or show_glass_player:
+    if caption_lang != "off" or show_glass_player or is_collage:
         words, segs = ([], [])
         if caption_lang != "off":
             words, segs = get_clip_caption_words(raw_cut, clip.start_sec, clip.end_sec, transcript, settings)
@@ -358,7 +372,11 @@ def render_short_clip(
             words, segs = maybe_transliterate_to_hinglish(words, segs, settings)
 
         pos_y_fn = None
-        if is_glass or (visual_style == "cards" and card_is_split):
+        if is_collage:
+            cap_y = int(layout_meta.get("cap_y", int(spec.height * 0.895)))
+            pos_y_fn = lambda _t, y=cap_y: y
+            align, margin_v = 5, 0
+        elif is_glass or (visual_style == "cards" and card_is_split):
             y_split = int(layout_meta.get("y_split", spec.height // 2))
             y_single = int(layout_meta.get("y_single", int(spec.height * 0.78)))
 
@@ -390,6 +408,9 @@ def render_short_clip(
             glass_duration_sec=clip.duration if show_glass_player else 0.0,
             glass_hdr_pos=layout_meta.get("hdr_pos", (562, 162)),
             glass_timer_pos=layout_meta.get("timer_pos", (760, 1747)),
+            collage_header=(clip.hook_overlay or clip.title) if is_collage else "",
+            collage_duration_sec=clip.duration if is_collage else 0.0,
+            collage_hdr_pos=layout_meta.get("top_hdr_pos", (spec.width // 2, int(spec.height * 0.095))),
         )
 
     _apply_overlays_and_finalize(reframed, final_mp4, ass_path, preset, settings)
