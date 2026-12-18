@@ -8,7 +8,14 @@ from typing import Optional
 
 from src.analyzer import ViralClip
 from src.captions import generate_ass_subtitles
-from src.config import ASPECT_RATIOS, EDITING_PRESETS, EditingPreset, Settings, parse_caption_mode
+from src.config import (
+    ASPECT_RATIOS,
+    EDITING_PRESETS,
+    EditingPreset,
+    Settings,
+    parse_caption_mode,
+    resolve_aspect_and_style,
+)
 from src.face_tracker import render_card_layout, render_glass_layout, render_tracked_crop
 from src.transcriber import (
     TranscriptResult,
@@ -61,15 +68,16 @@ def _apply_ffmpeg_aspect(
     input_clip: Path,
     output_clip: Path,
     aspect_ratio: str,
+    visual_style: str,
     width: int,
     height: int,
 ) -> None:
-    if aspect_ratio == "9x16_blur":
+    if visual_style == "blur":
         vf = (
             f"[0:v]split=2[bg][fg];"
             f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},boxblur=25:4,eq=brightness=-0.08[bg_blur];"
-            f"[fg]scale={width}:-2:force_original_aspect_ratio=decrease[fg_scaled];"
+            f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease[fg_scaled];"
             f"[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2"
         )
         _run_ffmpeg(
@@ -296,17 +304,22 @@ def render_short_clip(
     caption_mode: str,
     out_dir: Path,
     settings: Settings,
+    visual_style: str = "crop",
 ) -> Path:
     """End-to-end rendering of a single ViralClip."""
+    aspect_ratio, visual_style = resolve_aspect_and_style(aspect_ratio, visual_style)
+    is_glass = visual_style in ("glass", "glass_ui")
+    show_glass_player = visual_style == "glass_ui"
+
     caption_lang, caption_style = parse_caption_mode(caption_mode)
-    if aspect_ratio == "9x16_glass":
+    if is_glass:
         preset = EDITING_PRESETS["minimal_dark" if caption_style == "minimal" else "glass_neon"]
     elif caption_style == "minimal":
-        preset = EDITING_PRESETS["minimal_light" if aspect_ratio == "9x16_cards" else "minimal_dark"]
+        preset = EDITING_PRESETS["minimal_light" if visual_style == "cards" else "minimal_dark"]
     else:
         preset = settings.get_preset()
 
-    spec = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9x16_crop"])
+    spec = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9x16"])
 
     clip_work = out_dir / f"tmp_clip_{clip.index:02d}"
     clip_work.mkdir(parents=True, exist_ok=True)
@@ -318,21 +331,26 @@ def render_short_clip(
     # 1. Cut raw segment first (so face tracking & Whisper only touch ~45s)
     _cut_raw_segment(source_video, raw_cut, clip.start_sec, clip.duration)
 
-    # 2. Aspect ratio + optional face tracking / Light Cards / Glass Cards layout
+    # 2. Aspect ratio + style + optional face tracking
     card_is_split: list[bool] = []
     card_fps = 30.0
-    if aspect_ratio == "9x16_glass":
-        _, card_is_split, card_fps = render_glass_layout(raw_cut, reframed, spec.width, spec.height, face_tracking)
-    elif aspect_ratio == "9x16_cards":
-        _, card_is_split, card_fps = render_card_layout(raw_cut, reframed, spec.width, spec.height, face_tracking)
-    elif face_tracking in ("single", "split", "fixed_split") and aspect_ratio in ("9x16_crop", "4x5", "1x1"):
+    layout_meta: dict = {}
+    if is_glass:
+        _, card_is_split, card_fps, layout_meta = render_glass_layout(
+            raw_cut, reframed, spec.width, spec.height, face_tracking, show_player_ui=show_glass_player
+        )
+    elif visual_style == "cards":
+        _, card_is_split, card_fps, layout_meta = render_card_layout(
+            raw_cut, reframed, spec.width, spec.height, face_tracking
+        )
+    elif visual_style == "crop" and face_tracking in ("single", "split", "fixed_split"):
         render_tracked_crop(raw_cut, reframed, spec.width, spec.height, face_tracking)
     else:
-        _apply_ffmpeg_aspect(raw_cut, reframed, aspect_ratio, spec.width, spec.height)
+        _apply_ffmpeg_aspect(raw_cut, reframed, aspect_ratio, visual_style, spec.width, spec.height)
 
     # 3. Captions + Glass UI Overlay + Final Export
     ass_path: Optional[Path] = None
-    if caption_lang != "off" or aspect_ratio == "9x16_glass":
+    if caption_lang != "off" or show_glass_player:
         words, segs = ([], [])
         if caption_lang != "off":
             words, segs = get_clip_caption_words(raw_cut, clip.start_sec, clip.end_sec, transcript, settings)
@@ -340,19 +358,22 @@ def render_short_clip(
             words, segs = maybe_transliterate_to_hinglish(words, segs, settings)
 
         pos_y_fn = None
-        if aspect_ratio == "9x16_glass":
-            align, margin_v = 5, 0  # Centered inside the frosted middle glass pill (y=960)
-        elif aspect_ratio == "9x16_cards" and card_is_split:
+        if is_glass:
+            mid_y = int(layout_meta.get("mid_y", spec.height // 2))
+            pos_y_fn = lambda _t, y=mid_y: y
+            align, margin_v = 5, 0
+        elif visual_style == "cards" and card_is_split:
+            y_split = int(layout_meta.get("y_split", spec.height // 2))
+            y_single = int(layout_meta.get("y_single", int(spec.height * 0.75)))
+
             def _card_pos_y(t_sec: float) -> int:
                 f_idx = max(0, min(len(card_is_split) - 1, int(round(t_sec * card_fps))))
-                return 960 if card_is_split[f_idx] else 1440
+                return y_split if card_is_split[f_idx] else y_single
 
             pos_y_fn = _card_pos_y
             align, margin_v = 5, 0
-        elif face_tracking in ("split", "fixed_split") and aspect_ratio in ("9x16_crop", "4x5", "1x1"):
+        elif visual_style == "crop" and face_tracking in ("split", "fixed_split") and spec.height >= spec.width:
             align, margin_v = 5, 0  # Exact center divider line between top & bottom speakers
-        elif aspect_ratio == "9x16_cards":
-            align, margin_v = 2, 440
         else:
             align, margin_v = 2, None
 
@@ -367,8 +388,10 @@ def render_short_clip(
             alignment=align,
             margin_v_override=margin_v,
             pos_y_for_time=pos_y_fn,
-            glass_header=clip.title if aspect_ratio == "9x16_glass" else "",
-            glass_duration_sec=clip.duration if aspect_ratio == "9x16_glass" else 0.0,
+            glass_header=clip.title if show_glass_player else "",
+            glass_duration_sec=clip.duration if show_glass_player else 0.0,
+            glass_hdr_pos=layout_meta.get("hdr_pos", (562, 162)),
+            glass_timer_pos=layout_meta.get("timer_pos", (760, 1747)),
         )
 
     _apply_overlays_and_finalize(reframed, final_mp4, ass_path, preset, settings)

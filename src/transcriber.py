@@ -274,6 +274,10 @@ def _call_groq_whisper(audio_path: Path, settings: Settings) -> dict:
             ("response_format", "verbose_json"),
             ("timestamp_granularities[]", "word"),
             ("timestamp_granularities[]", "segment"),
+            (
+                "prompt",
+                "Hindi, Urdu, and English podcast conversation. Transcribe every Hindi, Urdu, and English word without skipping.",
+            ),
         ]
         resp = requests.post(GROQ_TRANSCRIPTION_URL, headers=headers, files=files, data=data, timeout=180)
     if not resp.ok:
@@ -520,6 +524,22 @@ def _gemini_transliterate_list(items: list[str], settings: Settings) -> Optional
         for idx, tok in mapped.items():
             if 0 <= idx < len(batch) and tok:
                 result[start_idx + idx] = tok
+
+    # Targeted cleanup pass if LLM missed any single word (e.g., leftover Devanagari/Urdu)
+    leftover_indices = [i for i, tok in enumerate(result) if _has_hindi_or_urdu(tok)]
+    if leftover_indices:
+        leftover_payload = [{"i": idx, "w": result[idx]} for idx in leftover_indices[:30]]
+        retry_prompt = (
+            "Convert every single word below from Devanagari/Urdu into clean Roman Hinglish letters "
+            "(no Devanagari or Arabic characters allowed in output). "
+            'Return ONLY valid JSON: {"items": [{"i": 0, "t": "..."}]}.\n\n'
+            + json.dumps(leftover_payload, ensure_ascii=False)
+        )
+        retried = _transliterate_batch_llm(retry_prompt, len(leftover_payload), settings)
+        for idx, tok in retried.items():
+            if 0 <= idx < len(result) and tok and not _has_hindi_or_urdu(tok):
+                result[idx] = tok
+
     return result
 
 

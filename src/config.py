@@ -18,14 +18,46 @@ class AspectSpec:
 
 
 ASPECT_RATIOS: dict[str, AspectSpec] = {
-    "9x16_crop": AspectSpec(1080, 1920, "9:16 Zoom Crop"),
-    "9x16_blur": AspectSpec(1080, 1920, "9:16 Blur BG"),
-    "9x16_cards": AspectSpec(1080, 1920, "9:16 Light Cards"),
-    "9x16_glass": AspectSpec(1080, 1920, "9:16 Glass Cards"),
+    "9x16": AspectSpec(1080, 1920, "9:16 Vertical"),
     "4x5": AspectSpec(1080, 1350, "4:5 Portrait"),
     "1x1": AspectSpec(1080, 1080, "1:1 Square"),
     "16x9": AspectSpec(1920, 1080, "16:9 Landscape"),
+    # Backward-compatible aliases
+    "9x16_crop": AspectSpec(1080, 1920, "9:16 Vertical"),
+    "9x16_blur": AspectSpec(1080, 1920, "9:16 Vertical"),
+    "9x16_cards": AspectSpec(1080, 1920, "9:16 Vertical"),
+    "9x16_glass": AspectSpec(1080, 1920, "9:16 Vertical"),
+    "9x16_glass_ui": AspectSpec(1080, 1920, "9:16 Vertical"),
 }
+
+VISUAL_STYLES: dict[str, str] = {
+    "crop": "Full Screen Crop",
+    "blur": "Blur Background",
+    "cards": "Light Cards",
+    "glass": "Glass Clean",
+    "glass_ui": "Glass + Player Bar",
+}
+
+
+def resolve_aspect_and_style(aspect_ratio: str, visual_style: str = "") -> tuple[str, str]:
+    """Normalize (aspect_ratio, visual_style) while supporting legacy combined aspect_ratio strings."""
+    legacy_map = {
+        "9x16_crop": ("9x16", "crop"),
+        "9x16_blur": ("9x16", "blur"),
+        "9x16_cards": ("9x16", "cards"),
+        "9x16_glass": ("9x16", "glass"),
+        "9x16_glass_ui": ("9x16", "glass_ui"),
+    }
+    ar = (aspect_ratio or "9x16").strip()
+    st = (visual_style or "").strip()
+    if ar in legacy_map:
+        mapped_ar, mapped_st = legacy_map[ar]
+        return mapped_ar, (st if st in VISUAL_STYLES else mapped_st)
+    if ar not in ("9x16", "4x5", "1x1", "16x9"):
+        ar = "9x16"
+    if st not in VISUAL_STYLES:
+        st = "crop"
+    return ar, st
 
 
 @dataclass(frozen=True)
@@ -210,7 +242,7 @@ class Settings:
             gemini_api_key=os.environ["GEMINI_API_KEY"].strip(),
             gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
             groq_api_key=os.environ["GROQ_API_KEY"].strip(),
-            groq_whisper_model=os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo").strip(),
+            groq_whisper_model=os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3").strip(),
             telegram_bot_token=os.environ["TELEGRAM_BOT_TOKEN"].strip(),
             allowed_telegram_user_id=os.environ["ALLOWED_TELEGRAM_USER_ID"].strip(),
             max_clips=int(os.getenv("MAX_CLIPS", "7")),

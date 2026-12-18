@@ -45,6 +45,8 @@ def generate_ass_subtitles(
     pos_y_for_time: Optional[Callable[[float], int]] = None,
     glass_header: str = "",
     glass_duration_sec: float = 0.0,
+    glass_hdr_pos: tuple[int, int] = (562, 162),
+    glass_timer_pos: tuple[int, int] = (760, 1747),
 ) -> Path:
     scale_factor = width / 1080.0
     cap_font_size = max(34, int(round(preset.font_size * scale_factor)))
@@ -74,10 +76,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events: list[str] = []
 
     if glass_duration_sec > 0.0:
+        hx, hy = glass_hdr_pos
+        tx, ty = glass_timer_pos
         if glass_header.strip():
-            short_hdr = _esc_ass(glass_header.strip().upper()[:28])
+            clean_hdr = textwrap.shorten(glass_header.strip().upper(), width=28, placeholder="")
+            if not clean_hdr:
+                clean_hdr = glass_header.strip().upper()[:28]
+            short_hdr = _esc_ass(clean_hdr)
             events.append(
-                f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(glass_duration_sec)},GlassUI,,0,0,0,,{{\\an5\\pos(562,162)}}{short_hdr}"
+                f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(glass_duration_sec)},GlassUI,,0,0,0,,{{\\an5\\pos({hx},{hy})}}{short_hdr}"
             )
         total_i = max(1, int(round(glass_duration_sec)))
         total_lbl = _fmt_mmss(total_i)
@@ -88,7 +95,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 continue
             cur_lbl = _fmt_mmss(min(sec_i, total_i))
             events.append(
-                f"Dialogue: 3,{_ass_time(t0)},{_ass_time(t1)},GlassUI,,0,0,0,,{{\\an5\\b0\\fs25\\pos(760,1747)}}{cur_lbl} / {total_lbl}"
+                f"Dialogue: 3,{_ass_time(t0)},{_ass_time(t1)},GlassUI,,0,0,0,,{{\\an5\\b0\\fs25\\pos({tx},{ty})}}{cur_lbl} / {total_lbl}"
             )
 
     if preset.show_hook_banner and hook_text.strip():

@@ -12,15 +12,13 @@ import requests
 TELEGRAM_MAX_BOT_FILE_BYTES = 49 * 1024 * 1024  # 50 MB Telegram Bot API limit (keep 1 MB safety margin)
 
 AR_SHORT_CODE = {
-    "9x16_crop": "0",
-    "9x16_blur": "1",
-    "4x5": "2",
-    "1x1": "3",
-    "16x9": "4",
-    "9x16_cards": "5",
-    "9x16_glass": "6",
+    "9x16": "0",
+    "4x5": "1",
+    "1x1": "2",
+    "16x9": "3",
 }
 FT_SHORT_CODE = {"single": "0", "split": "1", "off": "2", "fixed_split": "3"}
+ST_SHORT_CODE = {"crop": "0", "blur": "1", "cards": "2", "glass": "3", "glass_ui": "4"}
 CAP_SHORT_CODE = {
     "english": "0",
     "hinglish": "1",
@@ -120,11 +118,13 @@ class TelegramNotifier:
         face_tracking: str,
         caption_mode: str,
         chat_id: Optional[str] = None,
+        visual_style: str = "crop",
     ) -> None:
         ar_c = AR_SHORT_CODE.get(aspect_ratio, "0")
         ft_c = FT_SHORT_CODE.get(face_tracking, "0")
+        st_c = ST_SHORT_CODE.get(visual_style, "0")
         cp_c = CAP_SHORT_CODE.get(caption_mode, "0")
-        cb_data = f"r|{ar_c}|{ft_c}|{cp_c}|{file_id}"
+        cb_data = f"r|{ar_c}|{ft_c}|{st_c}|{cp_c}|{file_id}"
         if len(cb_data.encode("utf-8")) > 64:
             cb_data = "act:refresh"
 

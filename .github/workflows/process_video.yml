@@ -25,13 +25,10 @@ on:
       aspect_ratio:
         description: Output aspect ratio
         required: true
-        default: "9x16_crop"
+        default: "9x16"
         type: choice
         options:
-          - "9x16_crop"
-          - "9x16_blur"
-          - "9x16_cards"
-          - "9x16_glass"
+          - "9x16"
           - "4x5"
           - "1x1"
           - "16x9"
@@ -45,6 +42,17 @@ on:
           - "split"
           - "fixed_split"
           - "off"
+      visual_style:
+        description: Visual layout / card effect
+        required: true
+        default: "crop"
+        type: choice
+        options:
+          - "crop"
+          - "blur"
+          - "cards"
+          - "glass"
+          - "glass_ui"
       caption_mode:
         description: Caption style/language
         required: true
@@ -104,6 +112,7 @@ jobs:
           INPUT_TRANSCRIPT_ID: ${{ inputs.transcript_id }}
           INPUT_ASPECT_RATIO: ${{ inputs.aspect_ratio }}
           INPUT_FACE_TRACKING: ${{ inputs.face_tracking }}
+          INPUT_VISUAL_STYLE: ${{ inputs.visual_style }}
           INPUT_CAPTION_MODE: ${{ inputs.caption_mode }}
           INPUT_CHAT_ID: ${{ inputs.chat_id }}
         run: |

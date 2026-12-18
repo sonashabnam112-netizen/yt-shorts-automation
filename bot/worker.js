@@ -20,15 +20,19 @@ const VIDEO_EXTS = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"];
 const TRANSCRIPT_EXTS = [".json", ".vtt", ".srt", ".txt"];
 
 const AR_CODE_MAP = {
-  "0": "9x16_crop",
-  "1": "9x16_blur",
-  "2": "4x5",
-  "3": "1x1",
-  "4": "16x9",
-  "5": "9x16_cards",
-  "6": "9x16_glass",
+  "0": "9x16",
+  "1": "4x5",
+  "2": "1x1",
+  "3": "16x9",
 };
 const FT_CODE_MAP = { "0": "single", "1": "split", "2": "off", "3": "fixed_split" };
+const ST_CODE_MAP = {
+  "0": "crop",
+  "1": "blur",
+  "2": "cards",
+  "3": "glass",
+  "4": "glass_ui",
+};
 const CAP_CODE_MAP = {
   "0": "english",
   "1": "hinglish",
@@ -38,10 +42,7 @@ const CAP_CODE_MAP = {
 };
 
 const LABEL_AR = {
-  "9x16_crop": "9:16 Zoom Crop",
-  "9x16_blur": "9:16 Blur BG",
-  "9x16_cards": "9:16 Light Cards",
-  "9x16_glass": "9:16 Glass Cards",
+  "9x16": "9:16 Vertical",
   "4x5": "4:5 Portrait",
   "1x1": "1:1 Square",
   "16x9": "16:9 Landscape",
@@ -51,6 +52,13 @@ const LABEL_FT = {
   split: "2-Person Smart Split",
   fixed_split: "50/50 Fixed Split (No Track)",
   off: "Off",
+};
+const LABEL_ST = {
+  crop: "Full Screen Crop",
+  blur: "Blur Background",
+  cards: "Light Cards",
+  glass: "Glass Clean",
+  glass_ui: "Glass + Player Bar",
 };
 const LABEL_CAP = {
   english: "English (Hormozi)",
@@ -135,8 +143,9 @@ async function handleUpdate(update, env) {
         fileName: item.name,
         transcriptId: item.transcriptId || "",
         transcriptName: item.transcriptName || "",
-        aspectRatio: "9x16_crop",
+        aspectRatio: "9x16",
         faceTracking: "single",
+        visualStyle: "crop",
         captionMode: "english",
       };
       await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
@@ -158,7 +167,7 @@ async function handleUpdate(update, env) {
       if (session.aspectRatio === "16x9") {
         session.faceTracking = "off";
         await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
-        await askCaptions(env, chatId, messageId, session);
+        await askVisualStyle(env, chatId, messageId, session);
       } else {
         await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
         await askFaceTracking(env, chatId, messageId, session);
@@ -166,10 +175,34 @@ async function handleUpdate(update, env) {
       return;
     }
 
+    if (data === "act:back_ft") {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      if (session.aspectRatio === "16x9") return askAspectRatio(env, chatId, messageId, session);
+      await askFaceTracking(env, chatId, messageId, session);
+      return;
+    }
+
     if (data.startsWith("ft:")) {
       const session = await getSession(env, userId);
       if (!session) return showVideoList(env, chatId, userId, 0, messageId);
       session.faceTracking = data.slice(3);
+      await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
+      await askVisualStyle(env, chatId, messageId, session);
+      return;
+    }
+
+    if (data === "act:back_st") {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      await askVisualStyle(env, chatId, messageId, session);
+      return;
+    }
+
+    if (data.startsWith("st:")) {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      session.visualStyle = data.slice(3);
       await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
       await askCaptions(env, chatId, messageId, session);
       return;
@@ -204,8 +237,8 @@ async function handleUpdate(update, env) {
 
     if (data.startsWith("r|")) {
       const parts = data.split("|");
-      if (parts.length === 5) {
-        const [, arC, ftC, capC, fileId] = parts;
+      if (parts.length === 6) {
+        const [, arC, ftC, stC, capC, fileId] = parts;
         const meta = await getDriveFileMeta(env, fileId);
         const videos = await fetchRawFolderVideos(env);
         const match = videos.find((v) => v.id === fileId);
@@ -214,8 +247,9 @@ async function handleUpdate(update, env) {
           fileName: meta?.name || match?.name || fileId,
           transcriptId: match?.transcriptId || "",
           transcriptName: match?.transcriptName || "",
-          aspectRatio: AR_CODE_MAP[arC] || "9x16_crop",
+          aspectRatio: AR_CODE_MAP[arC] || "9x16",
           faceTracking: FT_CODE_MAP[ftC] || "single",
+          visualStyle: ST_CODE_MAP[stC] || "crop",
           captionMode: CAP_CODE_MAP[capC] || "english",
         };
         await launchWorkflow(env, chatId, messageId, session);
@@ -315,22 +349,17 @@ async function askAspectRatio(env, chatId, messageId, session) {
     chat_id: chatId,
     message_id: messageId,
     parse_mode: "HTML",
-    text: `🎬 <b>${escHtml(session.fileName)}</b>${txNote}\n\n<b>Step 1/3: Choose Aspect Ratio</b>`,
+    text: `🎬 <b>${escHtml(session.fileName)}</b>${txNote}\n\n<b>Step 1/4: Choose Aspect Ratio</b>`,
     reply_markup: {
       inline_keyboard: [
         [
-          { text: "📱 9:16 Zoom Crop", callback_data: "ar:9x16_crop" },
-          { text: "🌫️ 9:16 Blur BG", callback_data: "ar:9x16_blur" },
-        ],
-        [
-          { text: "🃏 9:16 Light Cards", callback_data: "ar:9x16_cards" },
-          { text: "🪩 9:16 Glass Cards", callback_data: "ar:9x16_glass" },
-        ],
-        [
+          { text: "📱 9:16 Vertical", callback_data: "ar:9x16" },
           { text: "📐 4:5 Portrait", callback_data: "ar:4x5" },
-          { text: "⬛ 1:1 Square", callback_data: "ar:1x1" },
         ],
-        [{ text: "🖥️ 16:9 Landscape", callback_data: "ar:16x9" }],
+        [
+          { text: "⬛ 1:1 Square", callback_data: "ar:1x1" },
+          { text: "🖥️ 16:9 Landscape", callback_data: "ar:16x9" },
+        ],
         [{ text: "⬅️ Back to Videos", callback_data: "act:refresh" }],
       ],
     },
@@ -345,7 +374,7 @@ async function askFaceTracking(env, chatId, messageId, session) {
     text:
       `🎬 <b>${escHtml(session.fileName)}</b>\n` +
       `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n\n` +
-      `<b>Step 2/3: Face Tracking Mode</b>`,
+      `<b>Step 2/4: Face Tracking Mode</b>`,
     reply_markup: {
       inline_keyboard: [
         [{ text: "👤 Single Active Speaker", callback_data: "ft:single" }],
@@ -353,6 +382,33 @@ async function askFaceTracking(env, chatId, messageId, session) {
         [{ text: "✂️ 50/50 Fixed Split (No Track)", callback_data: "ft:fixed_split" }],
         [{ text: "🚫 Off (Center Crop / Static)", callback_data: "ft:off" }],
         [{ text: "⬅️ Back", callback_data: "act:back_ar" }],
+      ],
+    },
+  });
+}
+
+async function askVisualStyle(env, chatId, messageId, session) {
+  await tgCall(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    parse_mode: "HTML",
+    text:
+      `🎬 <b>${escHtml(session.fileName)}</b>\n` +
+      `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
+      `👤 Face Track: <b>${LABEL_FT[session.faceTracking]}</b>\n\n` +
+      `<b>Step 3/4: Choose Style / Effect</b>`,
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "🎬 Full Screen Crop", callback_data: "st:crop" },
+          { text: "🌫️ Blur Background", callback_data: "st:blur" },
+        ],
+        [
+          { text: "🃏 Light Cards", callback_data: "st:cards" },
+          { text: "🪩 Glass Clean", callback_data: "st:glass" },
+        ],
+        [{ text: "🎛️ Glass + Top Pill & Progress Bar", callback_data: "st:glass_ui" }],
+        [{ text: "⬅️ Back", callback_data: "act:back_ft" }],
       ],
     },
   });
@@ -366,8 +422,9 @@ async function askCaptions(env, chatId, messageId, session) {
     text:
       `🎬 <b>${escHtml(session.fileName)}</b>\n` +
       `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
-      `👤 Face Track: <b>${LABEL_FT[session.faceTracking]}</b>\n\n` +
-      `<b>Step 3/3: Caption Style / Language</b>`,
+      `👤 Face Track: <b>${LABEL_FT[session.faceTracking]}</b>\n` +
+      `🎨 Style: <b>${LABEL_ST[session.visualStyle]}</b>\n\n` +
+      `<b>Step 4/4: Caption Style / Language</b>`,
     reply_markup: {
       inline_keyboard: [
         [
@@ -379,7 +436,7 @@ async function askCaptions(env, chatId, messageId, session) {
           { text: "🇮🇳 HI Minimal", callback_data: "cap:hinglish_minimal" },
         ],
         [{ text: "🚫 No Captions", callback_data: "cap:off" }],
-        [{ text: "⬅️ Back", callback_data: "act:back_ar" }],
+        [{ text: "⬅️ Back", callback_data: "act:back_st" }],
       ],
     },
   });
@@ -400,6 +457,7 @@ async function askConfirmation(env, chatId, messageId, session) {
       `${txLine}\n` +
       `📐 Aspect Ratio: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
       `👤 Face Tracking: <b>${LABEL_FT[session.faceTracking]}</b>\n` +
+      `🎨 Style / Effect: <b>${LABEL_ST[session.visualStyle]}</b>\n` +
       `💬 Captions: <b>${LABEL_CAP[session.captionMode]}</b>`,
     reply_markup: {
       inline_keyboard: [
@@ -435,6 +493,7 @@ async function launchWorkflow(env, chatId, messageId, session) {
         transcript_name: session.transcriptName || "",
         aspect_ratio: session.aspectRatio,
         face_tracking: session.faceTracking,
+        visual_style: session.visualStyle || "crop",
         caption_mode: session.captionMode,
         chat_id: String(chatId),
       },
@@ -460,7 +519,7 @@ async function launchWorkflow(env, chatId, messageId, session) {
     text:
       `🚀 <b>Workflow Triggered!</b>\n` +
       `🎬 Video: <code>${escHtml(session.fileName)}</code>\n` +
-      `📐 ${LABEL_AR[session.aspectRatio]} | 👤 ${LABEL_FT[session.faceTracking]} | 💬 ${LABEL_CAP[session.captionMode]}\n\n` +
+      `📐 ${LABEL_AR[session.aspectRatio]} | 👤 ${LABEL_FT[session.faceTracking]} | 🎨 ${LABEL_ST[session.visualStyle]} | 💬 ${LABEL_CAP[session.captionMode]}\n\n` +
       `🔗 <a href="https://github.com/${env.GH_REPO}/actions">Track Live Progress on GitHub Actions</a>\n` +
       `You'll receive finished Shorts + <code>metadata.txt</code> right here when done.`,
   });

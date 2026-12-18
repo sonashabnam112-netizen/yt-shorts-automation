@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 
 from src.analyzer import find_viral_clips, write_metadata_file
-from src.config import ASPECT_RATIOS, Settings, parse_caption_mode
+from src.config import Settings, parse_caption_mode, resolve_aspect_and_style
 from src.editor import render_short_clip
 from src.gdrive import GDriveClient
 from src.notifier import TelegramNotifier
@@ -38,13 +38,13 @@ def run_pipeline() -> None:
     file_id = os.environ["INPUT_FILE_ID"].strip()
     file_name = os.getenv("INPUT_FILE_NAME", "").strip()
     transcript_id = os.getenv("INPUT_TRANSCRIPT_ID", "").strip()
-    aspect_ratio = os.getenv("INPUT_ASPECT_RATIO", "9x16_crop").strip()
+    aspect_ratio = os.getenv("INPUT_ASPECT_RATIO", "9x16").strip()
     face_tracking = os.getenv("INPUT_FACE_TRACKING", "single").strip()
+    visual_style = os.getenv("INPUT_VISUAL_STYLE", "").strip()
     caption_mode = os.getenv("INPUT_CAPTION_MODE", "english").strip()
     chat_id = os.getenv("INPUT_CHAT_ID", settings.allowed_telegram_user_id).strip()
 
-    if aspect_ratio not in ASPECT_RATIOS:
-        aspect_ratio = "9x16_crop"
+    aspect_ratio, visual_style = resolve_aspect_and_style(aspect_ratio, visual_style)
 
     notifier = TelegramNotifier(settings.telegram_bot_token, chat_id)
     drive = GDriveClient(settings)
@@ -57,7 +57,7 @@ def run_pipeline() -> None:
         notifier.send_message(
             f"⚙️ <b>Pipeline Started</b>\n"
             f"🎬 Video: <code>{file_name}</code>\n"
-            f"📐 Aspect: <code>{aspect_ratio}</code> | 👤 Track: <code>{face_tracking}</code> | 💬 Captions: <code>{caption_mode}</code>",
+            f"📐 Aspect: <code>{aspect_ratio}</code> | 👤 Track: <code>{face_tracking}</code> | 🎨 Style: <code>{visual_style}</code> | 💬 Captions: <code>{caption_mode}</code>",
             chat_id=chat_id,
         )
 
@@ -111,6 +111,7 @@ def run_pipeline() -> None:
                 caption_mode=caption_mode,
                 out_dir=out_dir,
                 settings=settings,
+                visual_style=visual_style,
             )
             rendered_files.append(rendered)
 
@@ -169,6 +170,7 @@ def run_pipeline() -> None:
             face_tracking=face_tracking,
             caption_mode=caption_mode,
             chat_id=chat_id,
+            visual_style=visual_style,
         )
         raise
 
