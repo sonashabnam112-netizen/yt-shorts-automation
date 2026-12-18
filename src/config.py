@@ -245,7 +245,7 @@ class Settings:
             groq_whisper_model=os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3").strip(),
             telegram_bot_token=os.environ["TELEGRAM_BOT_TOKEN"].strip(),
             allowed_telegram_user_id=os.environ["ALLOWED_TELEGRAM_USER_ID"].strip(),
-            max_clips=int(os.getenv("MAX_CLIPS", "7")),
+            max_clips=int(os.getenv("MAX_CLIPS", "0") or 0),
             min_clip_sec=int(os.getenv("MIN_CLIP_SEC", "25")),
             max_clip_sec=int(os.getenv("MAX_CLIP_SEC", "70")),
             editing_preset=os.getenv("EDITING_PRESET", "hormozi_default").strip(),

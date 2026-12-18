@@ -358,15 +358,13 @@ def render_short_clip(
             words, segs = maybe_transliterate_to_hinglish(words, segs, settings)
 
         pos_y_fn = None
-        if is_glass:
-            mid_y = int(layout_meta.get("mid_y", spec.height // 2))
-            pos_y_fn = lambda _t, y=mid_y: y
-            align, margin_v = 5, 0
-        elif visual_style == "cards" and card_is_split:
+        if is_glass or (visual_style == "cards" and card_is_split):
             y_split = int(layout_meta.get("y_split", spec.height // 2))
-            y_single = int(layout_meta.get("y_single", int(spec.height * 0.75)))
+            y_single = int(layout_meta.get("y_single", int(spec.height * 0.78)))
 
             def _card_pos_y(t_sec: float) -> int:
+                if not card_is_split:
+                    return y_single
                 f_idx = max(0, min(len(card_is_split) - 1, int(round(t_sec * card_fps))))
                 return y_split if card_is_split[f_idx] else y_single
 

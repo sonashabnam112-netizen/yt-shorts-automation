@@ -668,6 +668,11 @@ def render_glass_layout(
     mid_h = max(108, int(round(target_h * 0.088)))
     mid_x = (target_w - mid_w) // 2
     mid_y = (target_h - mid_h) // 2 if not is_landscape else (frame_y + frame_h - mid_h // 2)
+    low_y = (
+        mid_y
+        if is_landscape
+        else (frame_y + frame_h - mid_h - max(28, int(round(frame_h * 0.045))))
+    )
 
     bot_w = min(890, int(round(target_w * 0.83)))
     bot_h = max(62, int(round(target_h * 0.044)))
@@ -678,6 +683,7 @@ def render_glass_layout(
     for key, (px, py, pw, ph, pr) in (
         ("top", (top_x, top_y, top_w, top_h, top_h // 2)),
         ("mid", (mid_x, mid_y, mid_w, mid_h, 28)),
+        ("mid_low", (mid_x, low_y, mid_w, mid_h, 28)),
         ("bot", (bot_x, bot_y, bot_w, bot_h, bot_h // 2)),
     ):
         pm = _make_rounded_mask(pw, ph, pr)
@@ -757,7 +763,7 @@ def render_glass_layout(
                 inner[pad_in : pad_in + top_slot_h, pad_in : pad_in + slot_w] = top_c
                 inner[pad_in + top_slot_h + gap_in : pad_in + top_slot_h + gap_in + bot_slot_h, pad_in : pad_in + slot_w] = bot_c
         else:
-            single_c = _crop_box_around(frame, scx, scy, single_slot_w, single_slot_h, anchor_y=0.35)
+            single_c = _crop_box_around(frame, scx, scy, single_slot_w, single_slot_h, anchor_y=0.30)
             inner[pad_in : pad_in + single_slot_h, pad_in : pad_in + single_slot_w] = single_c
 
         roi = canvas[frame_y : frame_y + frame_h, frame_x : frame_x + frame_w]
@@ -777,7 +783,7 @@ def render_glass_layout(
                 cur_h = max(8, bh + pulse)
                 cv2.line(canvas, (bx, ty + th // 2 - cur_h // 2), (bx, ty + th // 2 + cur_h // 2), bc, 3, cv2.LINE_AA)
 
-        mx, my, mw, mh, m_a, m_inv, m_b = pills["mid"]
+        mx, my, mw, mh, m_a, m_inv, m_b = pills["mid" if use_split else "mid_low"]
         _apply_frosted_pill(canvas, mx, my, mw, mh, m_a, m_inv, m_b, tint_bgr=(64, 54, 58), tint_strength=0.40)
 
         if show_player_ui:
@@ -804,7 +810,8 @@ def render_glass_layout(
 
     _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
     layout_meta = {
-        "mid_y": mid_y + mid_h // 2,
+        "y_split": mid_y + mid_h // 2,
+        "y_single": low_y + mid_h // 2,
         "hdr_pos": (top_x + top_w // 2 + 22, top_y + top_h // 2),
         "timer_pos": (bar_x1 + 92, bot_y + bot_h // 2),
     }

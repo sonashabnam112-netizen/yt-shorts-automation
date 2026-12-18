@@ -134,19 +134,19 @@ def _build_clip_prompt(
         else "Write hook_overlay, title, and description in punchy English."
     )
     return f"""You are a senior YouTube Shorts & Instagram Reels editor.
-Analyze the timestamped transcript below (video duration: {total_duration:.1f} seconds).
+Analyze the timestamped transcript window below (full video duration: {total_duration:.1f} seconds).
 
 TASK:
-Find up to {max_clips} of the MOST viral, self-contained clips.
-If there are fewer than {max_clips} genuinely strong clips, return FEWER—never include boring filler.
+Find up to {max_clips} of the MOST viral, completely self-contained clips from this section.
+If there are fewer than {max_clips} genuinely strong clips, return FEWER (even 0 if weak)—never include filler or confusing fragments.
 
-STRICT CLIP QUALITY RULES:
+STRICT CLIP QUALITY & STANDALONE MEANING RULES:
 1. Every clip MUST be between {min_clip_sec} and {max_clip_sec} seconds long.
-2. Every clip MUST make complete sense on its own to a cold viewer (clear context, full story/point, strong payoff or punchline—NEVER cut off mid-thought).
-3. Start every clip on a strong hook sentence (curiosity, bold claim, contrarian take, emotional peak, or surprising fact). Avoid starting with "Yeah so...", "And like...".
-4. End every clip cleanly on a strong closing statement or punchline BEFORE the speaker transitions to a new topic or asks a new follow-up question (never leave a trailing unanswered question at the end).
+2. COMPLETE 3-PART ARC: Every clip MUST contain (a) Clear Hook/Question or Subject Setup -> (b) Full Explanation/Story -> (c) Clear Conclusion, Takeaway, or Punchline. NEVER cut off mid-thought or mid-story.
+3. NO MISSING CONTEXT / NO VAGUE PRONOUNS: Never start a clip with "Because of that...", "And he told me...", "Yeah so this happens..." unless the subject/question is explicitly stated inside the clip! Include the interviewer's short setup question if needed so a cold viewer immediately understands WHAT and WHO they are talking about.
+4. CLEAN ENDING: End cleanly on a complete final sentence/takeaway BEFORE the speakers move to a new topic or ask an unrelated follow-up question.
 5. Do NOT pick overlapping time ranges.
-6. Only include clips scoring >= 7.0 out of 10.
+6. Only include clips scoring >= 7.5 out of 10 on standalone clarity + viral retention.
 7. {lang_hint}
 
 Return ONLY valid JSON matching this exact schema:
@@ -156,6 +156,7 @@ Return ONLY valid JSON matching this exact schema:
       "start_sec": 124.5,
       "end_sec": 176.0,
       "score": 9.2,
+      "self_contained_reason": "1 short sentence explaining the clear topic, hook, and complete payoff inside this clip",
       "hook_overlay": "Max 7 words punchy top banner hook",
       "title": "Catchy Shorts/Reels title (max 70 chars)",
       "description": "2-3 engaging lines summarizing the value/story for post caption",
@@ -304,63 +305,104 @@ def _call_groq_json(prompt: str, settings: Settings) -> dict:
     raise RuntimeError(f"Groq LLM fallback failed across available models: {last_err}")
 
 
+def _compute_target_clips(video_duration: float, configured_max: int) -> int:
+    """Scale clip target dynamically with duration unless explicitly pinned via MAX_CLIPS > 0."""
+    if configured_max > 0:
+        return configured_max
+    return max(4, min(20, int(round(video_duration / 480.0)) + 2))
+
+
+def _build_transcript_windows(
+    segments: list,
+    window_sec: float = 1200.0,
+    overlap_sec: float = 120.0,
+    max_chars: int = 18000,
+) -> list[str]:
+    """Split transcript into overlapping time windows so multi-hour podcasts never get skimmed or cut at boundaries."""
+    entries = [
+        (seg.start, seg.end, f"[{seg.start:.1f} - {seg.end:.1f}] {seg.text.strip()}")
+        for seg in segments
+        if seg.text.strip()
+    ]
+    if not entries:
+        return []
+
+    windows: list[str] = []
+    idx = 0
+    n = len(entries)
+    while idx < n:
+        win_start = entries[idx][0]
+        cur_lines: list[str] = []
+        cur_chars = 0
+        j = idx
+        while j < n:
+            s_sec, _e_sec, line = entries[j]
+            if cur_lines and ((s_sec - win_start) > window_sec or (cur_chars + len(line) + 1) > max_chars):
+                break
+            cur_lines.append(line)
+            cur_chars += len(line) + 1
+            j += 1
+
+        windows.append("\n".join(cur_lines))
+        if j >= n:
+            break
+
+        # Rewind into an overlap zone so stories crossing window boundaries stay whole
+        next_start_sec = max(win_start + 30.0, entries[j][0] - overlap_sec)
+        next_idx = idx + 1
+        while next_idx < j and entries[next_idx][0] < next_start_sec:
+            next_idx += 1
+        idx = next_idx if next_idx > idx else j
+
+    return windows
+
+
 def find_viral_clips(
     transcript: TranscriptResult,
     video_duration: float,
     settings: Settings,
     caption_mode: str,
 ) -> list[ViralClip]:
-    """Analyze full transcript with Gemini Flash (with retry + Groq LLM fallback) for viral Shorts."""
-    lines = [
-        f"[{seg.start:.1f} - {seg.end:.1f}] {seg.text}"
-        for seg in transcript.segments
-        if seg.text.strip()
-    ]
-    transcript_block = "\n".join(lines)
-    prompt = _build_clip_prompt(
-        transcript_block,
-        video_duration,
-        settings.max_clips,
-        settings.min_clip_sec,
-        settings.max_clip_sec,
-        caption_mode,
-    )
+    """Analyze transcript in overlapping windows with Gemini Flash (+ Groq fallback) for viral Shorts."""
+    target_clips = _compute_target_clips(video_duration, settings.max_clips)
+    windows = _build_transcript_windows(transcript.segments)
+    if not windows:
+        return []
 
-    parsed = _call_gemini_json(prompt, settings)
+    per_window_max = max(3, min(5, (target_clips + len(windows) - 1) // len(windows) + 1))
+    print(f"[analyzer] Target clips: {target_clips} across {len(windows)} transcript window(s)...")
+
     raw_clips: list[dict] = []
-    if parsed is not None:
-        raw_clips = parsed.get("clips", [])
-    else:
-        # Chunk transcript for Groq free-tier payload/TPM safety (~18k chars per chunk)
-        chunks: list[list[str]] = []
-        cur: list[str] = []
-        cur_len = 0
-        for ln in lines:
-            if cur and (cur_len + len(ln) > 18000):
-                chunks.append(cur)
-                cur = []
-                cur_len = 0
-            cur.append(ln)
-            cur_len += len(ln) + 1
-        if cur:
-            chunks.append(cur)
+    gemini_available = bool(settings.gemini_api_key)
+    for idx_w, win_text in enumerate(windows, start=1):
+        prompt = _build_clip_prompt(
+            win_text,
+            video_duration,
+            per_window_max,
+            settings.min_clip_sec,
+            settings.max_clip_sec,
+            caption_mode,
+        )
+        parsed = None
+        if gemini_available:
+            print(f"[analyzer] Analyzing window {idx_w}/{len(windows)} via Gemini...")
+            parsed = _call_gemini_json(prompt, settings)
+            if parsed is None:
+                gemini_available = False
+        if parsed is None:
+            print(f"[analyzer] Analyzing window {idx_w}/{len(windows)} via Groq LLM fallback...")
+            parsed = _call_groq_json(prompt, settings)
 
-        per_chunk_max = max(3, (settings.max_clips + len(chunks) - 1) // len(chunks))
-        for idx_c, ch in enumerate(chunks, start=1):
-            print(f"[analyzer] Running Groq LLM fallback chunk {idx_c}/{len(chunks)}...")
-            c_prompt = _build_clip_prompt(
-                "\n".join(ch),
-                video_duration,
-                per_chunk_max,
-                settings.min_clip_sec,
-                settings.max_clip_sec,
-                caption_mode,
-            )
-            c_parsed = _call_groq_json(c_prompt, settings)
-            raw_clips.extend(c_parsed.get("clips", []))
+        if parsed:
+            raw_clips.extend(parsed.get("clips", []))
+        if len(windows) > 3 and idx_w < len(windows):
+            time.sleep(1.5)
 
     validated: list[ViralClip] = []
     for item in raw_clips:
+        score = float(item.get("score", 8.0))
+        if score < 7.0:
+            continue
         s = float(item["start_sec"])
         e = float(item["end_sec"])
         s_snap, e_snap = _snap_timestamps(s, e, transcript, video_duration)
@@ -379,7 +421,7 @@ def find_viral_clips(
                 index=0,
                 start_sec=s_snap,
                 end_sec=e_snap,
-                score=float(item.get("score", 8.0)),
+                score=score,
                 hook_overlay=hook,
                 title=title,
                 description=desc,
@@ -387,7 +429,7 @@ def find_viral_clips(
             )
         )
 
-    final_clips = _remove_overlaps(validated)[: settings.max_clips]
+    final_clips = _remove_overlaps(validated)[:target_clips]
     for i, clip in enumerate(final_clips, start=1):
         clip.index = i
         clip.filename = f"short_{i:02d}_{_slugify(clip.title)}.mp4"

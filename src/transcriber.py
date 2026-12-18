@@ -274,10 +274,6 @@ def _call_groq_whisper(audio_path: Path, settings: Settings) -> dict:
             ("response_format", "verbose_json"),
             ("timestamp_granularities[]", "word"),
             ("timestamp_granularities[]", "segment"),
-            (
-                "prompt",
-                "Hindi, Urdu, and English podcast conversation. Transcribe every Hindi, Urdu, and English word without skipping.",
-            ),
         ]
         resp = requests.post(GROQ_TRANSCRIPTION_URL, headers=headers, files=files, data=data, timeout=180)
     if not resp.ok:
