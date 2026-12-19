@@ -53,7 +53,31 @@ const CAP_STYLE_MAP = {
   "5": "red_callout",
   "6": "burgundy_box",
   "7": "clean_doc",
-  "8": "off",
+  "8": "marker_lavender",
+  "9": "glide_red",
+  a: "chip_yellow",
+  b: "sticker",
+  c: "comic_bubble",
+  d: "bouncing_dot",
+  e: "doodle_spark",
+  f: "handwritten_wave",
+  g: "decode",
+  h: "baby_steps",
+  i: "youshaei",
+  j: "glitch_3d",
+  k: "retro_3d",
+  l: "beasty",
+  m: "popline",
+  n: "typewriter",
+  p: "font_shuffle",
+  q: "highlighter_box",
+  r: "deep_diver",
+  s: "breathe",
+  t: "backdrop",
+  u: "stack_cut",
+  v: "pod_magenta",
+  w: "crossline",
+  o: "off",
 };
 
 const LABEL_AR = {
@@ -94,8 +118,58 @@ const LABEL_CAP_STYLE = {
   red_callout: "Red Callout + Micro",
   burgundy_box: "Burgundy Box",
   clean_doc: "Clean Doc Fade",
+  marker_lavender: "Lavender Marker",
+  glide_red: "Red Glide Pill",
+  chip_yellow: "Chip Highlight",
+  sticker: "Tilted Stickers",
+  comic_bubble: "Comic Bubble",
+  bouncing_dot: "Bouncing Dot",
+  doodle_spark: "Doodle Spark",
+  handwritten_wave: "Handwritten Wave",
+  decode: "Decode Matrix",
+  baby_steps: "Baby Steps Pink",
+  youshaei: "Youshaei Mint",
+  glitch_3d: "Glitch 3D",
+  retro_3d: "Retro 3D",
+  beasty: "Beasty Glow",
+  popline: "Popline Bar",
+  typewriter: "Typewriter Cursor",
+  font_shuffle: "Font Shuffle",
+  highlighter_box: "Highlighter Neon",
+  deep_diver: "Deep Diver Bar",
+  breathe: "Breathe Neon",
+  backdrop: "Cinema Backdrop",
+  stack_cut: "Stack Cut",
+  pod_magenta: "Pod Magenta",
+  crossline: "Crossline Stagger",
   off: "No Captions",
 };
+const CAP_PAGES = [
+  [
+    [{ text: "🔥 Hormozi Bold", callback_data: "cap:hormozi" }, { text: "✨ Neon Green", callback_data: "cap:neon_green" }],
+    [{ text: "🥇 Gold 2-Tier", callback_data: "cap:gold_tier" }, { text: "🎭 Red Script", callback_data: "cap:red_script" }],
+    [{ text: "🎨 Gold Italic", callback_data: "cap:gold_italic" }, { text: "🎯 Red Callout", callback_data: "cap:red_callout" }],
+    [{ text: "🟥 Burgundy Box", callback_data: "cap:burgundy_box" }, { text: "🕊️ Clean Doc", callback_data: "cap:clean_doc" }],
+  ],
+  [
+    [{ text: "💜 Lavender Marker", callback_data: "cap:marker_lavender" }, { text: "🔴 Red Glide Pill", callback_data: "cap:glide_red" }],
+    [{ text: "🟡 Chip Highlight", callback_data: "cap:chip_yellow" }, { text: "🏷️ Tilted Stickers", callback_data: "cap:sticker" }],
+    [{ text: "💬 Comic Bubble", callback_data: "cap:comic_bubble" }, { text: "🟠 Bouncing Dot", callback_data: "cap:bouncing_dot" }],
+    [{ text: "✨ Doodle Spark", callback_data: "cap:doodle_spark" }, { text: "✍️ Handwritten Wave", callback_data: "cap:handwritten_wave" }],
+  ],
+  [
+    [{ text: "🔐 Decode Matrix", callback_data: "cap:decode" }, { text: "🩷 Baby Steps Pink", callback_data: "cap:baby_steps" }],
+    [{ text: "🩵 Youshaei Mint", callback_data: "cap:youshaei" }, { text: "🎆 Glitch 3D", callback_data: "cap:glitch_3d" }],
+    [{ text: "🕹️ Retro 3D", callback_data: "cap:retro_3d" }, { text: "🦁 Beasty Glow", callback_data: "cap:beasty" }],
+    [{ text: "🟣 Popline Bar", callback_data: "cap:popline" }, { text: "👾 Typewriter", callback_data: "cap:typewriter" }],
+  ],
+  [
+    [{ text: "🔀 Font Shuffle", callback_data: "cap:font_shuffle" }, { text: "🟦 Highlighter Neon", callback_data: "cap:highlighter_box" }],
+    [{ text: "📏 Deep Diver Bar", callback_data: "cap:deep_diver" }, { text: "💚 Breathe Neon", callback_data: "cap:breathe" }],
+    [{ text: "🎞️ Cinema Backdrop", callback_data: "cap:backdrop" }, { text: "🧱 Stack Cut", callback_data: "cap:stack_cut" }],
+    [{ text: "💖 Pod Magenta", callback_data: "cap:pod_magenta" }, { text: "📐 Crossline", callback_data: "cap:crossline" }],
+  ],
+];
 const LABEL_LANG = {
   english: "🇬🇧 English",
   hinglish: "🇮🇳 Hinglish",
@@ -257,7 +331,7 @@ async function handleUpdate(update, env) {
     if (data === "act:back_cap") {
       const session = await getSession(env, userId);
       if (!session) return showVideoList(env, chatId, userId, 0, messageId);
-      await askCaptions(env, chatId, messageId, session);
+      await askCaptions(env, chatId, messageId, session, session.capPage || 0);
       return;
     }
 
@@ -266,7 +340,17 @@ async function handleUpdate(update, env) {
       if (!session) return showVideoList(env, chatId, userId, 0, messageId);
       session.captionLang = session.captionLang === "hinglish" ? "english" : "hinglish";
       await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
-      await askCaptions(env, chatId, messageId, session);
+      await askCaptions(env, chatId, messageId, session, session.capPage || 0);
+      return;
+    }
+
+    if (data.startsWith("cpg:")) {
+      const session = await getSession(env, userId);
+      if (!session) return showVideoList(env, chatId, userId, 0, messageId);
+      const pg = parseInt(data.slice(4), 10) || 0;
+      session.capPage = pg;
+      await env.BOT_STATE.put(`session:${userId}`, JSON.stringify(session), { expirationTtl: 3600 });
+      await askCaptions(env, chatId, messageId, session, pg);
       return;
     }
 
@@ -508,8 +592,14 @@ async function askVisualStyle(env, chatId, messageId, session) {
   });
 }
 
-async function askCaptions(env, chatId, messageId, session) {
+async function askCaptions(env, chatId, messageId, session, pageIdx = 0) {
+  const safePg = Math.max(0, Math.min(pageIdx, CAP_PAGES.length - 1));
   const curLang = session.captionLang === "hinglish" ? "🇮🇳 Hinglish (Tap to switch 🇬🇧 EN)" : "🇬🇧 English (Tap to switch 🇮🇳 HI)";
+  const navRow = [];
+  if (safePg > 0) navRow.push({ text: "⬅️ Prev Styles", callback_data: `cpg:${safePg - 1}` });
+  navRow.push({ text: `📄 Page ${safePg + 1}/${CAP_PAGES.length}`, callback_data: "act:noop_cap" });
+  if (safePg + 1 < CAP_PAGES.length) navRow.push({ text: "More Styles ➡️", callback_data: `cpg:${safePg + 1}` });
+
   await tgCall(env, "editMessageText", {
     chat_id: chatId,
     message_id: messageId,
@@ -519,28 +609,16 @@ async function askCaptions(env, chatId, messageId, session) {
       `📐 Aspect: <b>${LABEL_AR[session.aspectRatio]}</b>\n` +
       `👤 Face Track: <b>${LABEL_FT[session.faceTracking]}</b>\n` +
       `🎨 Style: <b>${LABEL_ST[session.visualStyle]}</b>\n\n` +
-      `<b>Step 4/6: Caption & Kinetic Typography</b>`,
+      `<b>Step 4/6: Caption & Kinetic Typography (Page ${safePg + 1}/${CAP_PAGES.length})</b>`,
     reply_markup: {
       inline_keyboard: [
         [{ text: `🌐 Lang: ${curLang}`, callback_data: "act:flip_lang" }],
+        ...CAP_PAGES[safePg],
+        navRow,
         [
-          { text: "🔥 Hormozi Bold", callback_data: "cap:hormozi" },
-          { text: "✨ Neon Green Glow", callback_data: "cap:neon_green" },
+          { text: "🚫 No Captions", callback_data: "cap:off" },
+          { text: "⬅️ Back", callback_data: "act:back_st" },
         ],
-        [
-          { text: "🥇 Gold 2-Tier Glow", callback_data: "cap:gold_tier" },
-          { text: "🎭 Red Script Kinetic", callback_data: "cap:red_script" },
-        ],
-        [
-          { text: "🎨 Gold + Italic Kinetic", callback_data: "cap:gold_italic" },
-          { text: "🎯 Red Callout + Micro", callback_data: "cap:red_callout" },
-        ],
-        [
-          { text: "🟥 Burgundy Box", callback_data: "cap:burgundy_box" },
-          { text: "🕊️ Clean Doc Fade", callback_data: "cap:clean_doc" },
-        ],
-        [{ text: "🚫 No Captions", callback_data: "cap:off" }],
-        [{ text: "⬅️ Back", callback_data: "act:back_st" }],
       ],
     },
   });

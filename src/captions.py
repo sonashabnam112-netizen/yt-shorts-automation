@@ -10,6 +10,22 @@ from typing import Callable, Optional
 from src.config import EditingPreset
 from src.transcriber import TranscriptSegment, WordTimestamp
 
+PILLOW_CAPTION_STYLES = {
+    "marker_lavender",
+    "glide_red",
+    "chip_yellow",
+    "sticker",
+    "comic_bubble",
+    "bouncing_dot",
+    "doodle_spark",
+    "handwritten_wave",
+    "popline",
+    "typewriter",
+    "highlighter_box",
+    "deep_diver",
+    "backdrop",
+}
+
 _STOPWORDS = {
     "the", "and", "for", "that", "this", "with", "from", "you", "your", "are", "was",
     "were", "have", "has", "had", "not", "but", "what", "when", "where", "how", "why",
@@ -234,7 +250,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         y_val = pos_y_for_time(t_mid) if pos_y_for_time else cy_default
         return cx_default, y_val
 
-    if caption_style == "off":
+    if caption_style == "off" or caption_style in PILLOW_CAPTION_STYLES:
         out_ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
         return out_ass_path
 
@@ -400,6 +416,154 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 events.append(
                     f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(max(w_end, g_end))},CleanDoc,,0,0,0,,{{\\an5\\pos({x},{y})\\fad(120,75)}}{phrase}"
                 )
+
+        elif caption_style == "decode":
+            scramble_pool = ("1&VA", "@X4#", "#Q9$", "Z0@!", "M7*?")
+            dec_fs = max(34, int(round(cap_font_size * 0.96)))
+            for g_num, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                dur = w_end - w_start
+                t1 = min(w_end, w_start + min(0.055, dur * 0.28))
+                t2 = min(w_end, t1 + min(0.055, dur * 0.28))
+                vis = group[: active_idx + 1]
+                cur_w = group[active_idx].word.upper()
+                raw_scram = scramble_pool[(g_num + active_idx) % len(scramble_pool)]
+                s1 = (raw_scram * 3)[: max(2, len(cur_w))]
+                s2 = (cur_w[: max(1, len(cur_w) // 2)] + raw_scram)[: max(2, len(cur_w))]
+
+                def _fmt_decode(toks_pre: list[str], tail_ass: str) -> str:
+                    all_toks = toks_pre + [tail_ass]
+                    if len(all_toks) >= 3:
+                        return f"{' '.join(all_toks[:2])}\\N{all_toks[2]}"
+                    return " ".join(all_toks)
+
+                pre = [_esc_ass(t.word.upper()) for t in vis[:-1]]
+                base_dec = f"\\fnCourier Prime\\b1\\fs{dec_fs}\\an5\\pos({x},{y})\\c&H00FFFFFF&\\3c&H00000000&\\bord2.5\\shad2"
+                if t1 > w_start + 0.01:
+                    msg1 = _fmt_decode(pre, f"{{\\c&H0078EE5A&}}{_esc_ass(s1)}{{\\c&H00FFFFFF&}}")
+                    events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(t1)},Caption,,0,0,0,,{{{base_dec}}}{msg1}")
+                if t2 > t1 + 0.01:
+                    msg2 = _fmt_decode(pre, f"{{\\c&H0098FF82&}}{_esc_ass(s2)}{{\\c&H00FFFFFF&}}")
+                    events.append(f"Dialogue: 1,{_ass_time(t1)},{_ass_time(t2)},Caption,,0,0,0,,{{{base_dec}}}{msg2}")
+                msg_fin = _fmt_decode(pre, _esc_ass(cur_w))
+                events.append(f"Dialogue: 1,{_ass_time(t2)},{_ass_time(w_end)},Caption,,0,0,0,,{{{base_dec}}}{msg_fin}")
+
+        elif caption_style == "font_shuffle":
+            cond_fs = max(42, int(round(cap_font_size * 1.18)))
+            scr_fs = max(44, int(round(cap_font_size * 1.24)))
+            for g_num, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                split_pt = max(1, len(group) - 1) if len(group) >= 2 else len(group)
+                top_toks = group[:split_pt]
+                bot_toks = group[split_pt:]
+                top_s = " ".join(
+                    f"{{\\alpha&H00&}}{_esc_ass(t.word.upper())}" if j <= active_idx else f"{{\\alpha&H70&}}{_esc_ass(t.word.upper())}"
+                    for j, t in enumerate(top_toks)
+                )
+                bot_s = " ".join(
+                    f"{{\\alpha&H00&}}{_esc_ass(t.word.lower())}" if (split_pt + j) <= active_idx else f"{{\\alpha&H80&}}{_esc_ass(t.word.lower())}"
+                    for j, t in enumerate(bot_toks)
+                )
+                if top_s:
+                    events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fnBebas Neue\\b1\\fs{cond_fs}\\an5\\pos({x},{y - 26})\\c&H00FFFFFF&\\bord3\\shad2}}{top_s}")
+                if bot_s:
+                    events.append(f"Dialogue: 2,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fnDancing Script\\b1\\fs{scr_fs}\\an5\\pos({x},{y + 30})\\c&H00FFFFFF&\\bord2\\shad2}}{bot_s}")
+
+        elif caption_style == "breathe":
+            br_fs = max(38, int(round(cap_font_size * 1.06)))
+            for g_num, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                ang = 4.0 if g_num % 2 == 0 else -4.0
+                row = " ".join(
+                    f"{{\\c&H0048FF55&}}{_esc_ass(t.word.upper())}" if j == active_idx else f"{{\\c&H00FFFFFF&}}{_esc_ass(t.word.upper())}"
+                    for j, t in enumerate(group)
+                )
+                events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\fs{br_fs}\\frz{ang}\\3c&H00E838A8&\\bord8\\blur4\\shad0\\alpha&H40&}}{row}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\fs{br_fs}\\frz{ang}\\3c&H00D82898&\\bord4\\shad0\\fscx110\\fscy110\\t(0,110,\\fscx100\\fscy100)}}{row}")
+
+        elif caption_style == "stack_cut":
+            stk_fs = max(38, int(round(cap_font_size * 1.02)))
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                stacked = "\\N".join(
+                    f"{{\\c&H00FFFFFF&\\fscx108\\fscy108}}{_esc_ass(t.word.upper())}{{\\fscx100\\fscy100}}"
+                    if j == active_idx
+                    else f"{{\\c&H00C6D0FF&}}{_esc_ass(t.word.upper())}"
+                    for j, t in enumerate(group)
+                )
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\fs{stk_fs}\\fsp1\\bord2\\shad2\\blur0.8}}{stacked}")
+
+        elif caption_style == "pod_magenta":
+            pm_fs = max(46, int(round(cap_font_size * 1.28)))
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 2, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                row = " ".join(
+                    f"{{\\c&H00F848FF&\\fscx112\\fscy112}}{_esc_ass(t.word.upper())}{{\\fscx100\\fscy100}}"
+                    if j == active_idx
+                    else f"{{\\c&H00D028D8&}}{_esc_ass(t.word.upper())}"
+                    for j, t in enumerate(group)
+                )
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fnBebas Neue\\b1\\an5\\pos({x},{y})\\fs{pm_fs}\\3c&H00000000&\\bord5\\shad2}}{row}")
+
+        elif caption_style == "crossline":
+            cl_fs = max(30, int(round(cap_font_size * 0.78)))
+            shift_px = max(36, int(round(width * 0.08)))
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 4, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                mid = max(1, len(group) // 2)
+                top_toks, bot_toks = group[:mid], group[mid:]
+                top_s = " ".join(f"{{\\alpha&H00&}}{_esc_ass(t.word.lower())}" if j <= active_idx else f"{{\\alpha&H65&}}{_esc_ass(t.word.lower())}" for j, t in enumerate(top_toks))
+                bot_s = " ".join(f"{{\\alpha&H00&}}{_esc_ass(t.word.lower())}" if (mid + j) <= active_idx else f"{{\\alpha&H65&}}{_esc_ass(t.word.lower())}" for j, t in enumerate(bot_toks))
+                if top_s:
+                    events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x - shift_px},{y - 24})\\fs{cl_fs}\\c&H00FFFFFF&\\bord1\\shad2}}{top_s}")
+                if bot_s:
+                    events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x + shift_px},{y + 24})\\fs{cl_fs}\\c&H00FFFFFF&\\bord1\\shad2}}{bot_s}")
+
+        elif caption_style == "baby_steps":
+            pink_ass = "&H00B455FF&"
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                vis = " ".join(_esc_ass(t.word.upper()) for t in group[: active_idx + 1])
+                events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\c{pink_ass}\\3c{pink_ass}\\bord6\\blur8\\shad0\\alpha&H55&}}{vis}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\c&H00FFFFFF&\\3c{pink_ass}\\bord2\\shad0\\fscx108\\fscy108\\t(0,95,\\fscx100\\fscy100)}}{vis}")
+
+        elif caption_style == "youshaei":
+            mint_ass = "&H00D4F545&"
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 4, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                row = " ".join(
+                    f"{{\\alpha&H00&\\c{mint_ass}\\b1}}{_esc_ass(t.word.upper())}"
+                    if j == active_idx
+                    else f"{{\\alpha&H78&\\c&H00D8D8DC&\\b1}}{_esc_ass(t.word.upper())}"
+                    for j, t in enumerate(group)
+                )
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\fs{max(28, int(cap_font_size * 0.78))}\\bord0\\shad0}}{row}")
+
+        elif caption_style == "glitch_3d":
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                txt = " ".join(_esc_ass(t.word.lower() if j != active_idx else t.word.upper()) for j, t in enumerate(group))
+                events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x - 5},{y + 4})\\c&H002222EE&\\bord0\\shad0\\alpha&H35&}}{txt}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x + 4},{y - 2})\\c&H00F0D820&\\bord0\\shad0\\alpha&H45&}}{txt}")
+                events.append(f"Dialogue: 2,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\c&H0038B8FF&\\bord1\\shad0}}{txt}")
+
+        elif caption_style == "retro_3d":
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                txt = " ".join(_esc_ass(t.word.upper()) for t in group)
+                events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x + 5},{y + 6})\\c&H00181898&\\3c&H00181898&\\bord4\\shad0}}{txt}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\c&H0030C8FF&\\3c&H001848C8&\\bord3\\shad0\\fscx108\\fscy108\\t(0,90,\\fscx100\\fscy100)}}{txt}")
+
+        elif caption_style == "beasty":
+            for g_num, group, active_idx, w_start, w_end in _iter_word_events(words, 2, hold_cap, cap_end_cutoff):
+                x, y = _xy((w_start + w_end) / 2.0)
+                ang = 2.5 if g_num % 2 == 0 else -2.5
+                txt = " ".join(
+                    f"{{\\c&H0044FF55&}}{_esc_ass(t.word.upper())}" if j == active_idx else f"{{\\c&H00FFFFFF&}}{_esc_ass(t.word.upper())}"
+                    for j, t in enumerate(group)
+                )
+                events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\frz{ang}\\bord7\\blur5\\3c&H00000000&\\shad0}}{txt}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\frz{ang}\\bord3\\shad0\\fscx118\\fscy118\\t(0,100,\\fscx100\\fscy100)}}{txt}")
 
         else:  # "hormozi" & card defaults
             for _, group, active_idx, w_start, w_end in _iter_word_events(words, grp_size, hold_cap, cap_end_cutoff):

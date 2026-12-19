@@ -87,6 +87,8 @@ jobs:
           curl -fsSL "https://github.com/google/fonts/raw/main/ofl/playfairdisplay/PlayfairDisplay-Italic%5Bwght%5D.ttf" -o assets/fonts/PlayfairDisplay-Italic.ttf || true
           curl -fsSL "https://github.com/google/fonts/raw/main/ofl/dancingscript/DancingScript%5Bwght%5D.ttf" -o assets/fonts/DancingScript.ttf || true
           curl -fsSL "https://github.com/google/fonts/raw/main/ofl/bebasneue/BebasNeue-Regular.ttf" -o assets/fonts/BebasNeue.ttf || true
+          curl -fsSL "https://github.com/google/fonts/raw/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf" -o assets/fonts/JetBrainsMono.ttf || true
+          curl -fsSL "https://github.com/google/fonts/raw/main/ofl/courierprime/CourierPrime-Bold.ttf" -o assets/fonts/CourierPrime-Bold.ttf || true
 
       - name: Install Python dependencies
         run: |

@@ -9,6 +9,7 @@ from typing import Optional
 
 from src.analyzer import ViralClip
 from src.captions import generate_ass_subtitles
+from src.pillow_captions import PILLOW_STYLES, render_pillow_caption_overlay
 from src.config import (
     ASPECT_RATIOS,
     EDITING_PRESETS,
@@ -486,6 +487,24 @@ def render_short_clip(
             outro_quote=outro_txt,
             outro_total_sec=clip.duration if outro_txt else 0.0,
         )
+
+        if caption_lang != "off" and caption_style in PILLOW_STYLES:
+            pillow_out = clip_work / "03_pillow_caps.mp4"
+            max_end = (clip.duration - 0.92) if (outro_txt and clip.duration > 2.2) else None
+            render_pillow_caption_overlay(
+                reframed,
+                pillow_out,
+                spec.width,
+                spec.height,
+                words,
+                segs,
+                caption_style,
+                pos_y_for_time=pos_y_fn,
+                pos_x_override=layout_meta.get("cap_x"),
+                max_end_sec=max_end,
+                assets_dir=settings.assets_dir,
+            )
+            reframed = pillow_out
 
     _apply_overlays_and_finalize(reframed, final_mp4, ass_path, preset, settings)
     return final_mp4
