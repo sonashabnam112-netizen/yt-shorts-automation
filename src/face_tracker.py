@@ -1425,12 +1425,12 @@ def render_retro_os_layout(
         cap_sg = cap_sp
     else:
         ww = int(round(target_w * 0.78))
-        wh = int(round(target_h * 0.30))
+        wh = int(round(target_h * 0.285))
         wx = (target_w - ww) // 2
-        sp_slots_def = [(wx, int(target_h * 0.115), ww, wh, "HOST_CAM.MOV"), (wx, int(target_h * 0.545), ww, wh, "GUEST_CAM.MOV")]
-        sg_slots_def = [(wx, int(target_h * 0.145), ww, int(round(target_h * 0.54)), "MAIN_FEED.MOV")]
-        cap_sp = (int(target_w * 0.09), int(target_h * 0.43), int(target_w * 0.82), int(target_h * 0.095))
-        cap_sg = (int(target_w * 0.09), int(target_h * 0.715), int(target_w * 0.82), int(target_h * 0.105))
+        sp_slots_def = [(wx, int(target_h * 0.095), ww, wh, "HOST_CAM.MOV"), (wx, int(target_h * 0.565), ww, wh, "GUEST_CAM.MOV")]
+        sg_slots_def = [(wx, int(target_h * 0.13), ww, int(round(target_h * 0.53)), "MAIN_FEED.MOV")]
+        cap_sp = (int(target_w * 0.08), int(target_h * 0.405), int(target_w * 0.84), int(target_h * 0.125))
+        cap_sg = (int(target_w * 0.08), int(target_h * 0.695), int(target_w * 0.84), int(target_h * 0.130))
 
     split_bg, split_win = _make_grid_bg(sp_slots_def, cap_sp)
     single_bg, single_win = _make_grid_bg(sg_slots_def, cap_sg)
@@ -1762,13 +1762,13 @@ def render_editorial_frame_layout(
         fw, fh = sq, sq
         fx, fy = (target_w - fw) // 2, (target_h - fh) // 2
         mask = _make_rounded_mask(fw, fh, 34)
-        cap_y = target_h // 2
+        cap_y = fy + int(round(fh * 0.74))
     elif style == "cinema_shutter":
         fw = target_w if not is_landscape else int(target_w * 0.94)
         fh = max(320, int(round(fw * 0.56)))
         fx, fy = (target_w - fw) // 2, (target_h - fh) // 2
         mask = np.full((fh, fw), 255, dtype=np.uint8)
-        cap_y = target_h // 2
+        cap_y = fy + fh - max(56, int(round(fh * 0.11)))
     elif style == "white_cutout":
         fw = int(round(target_w * 0.92))
         fh = int(round(fw * 0.62)) if not is_landscape else int(round(target_h * 0.78))
@@ -1789,7 +1789,7 @@ def render_editorial_frame_layout(
         cap_y = int(round(target_h * 0.66))
 
     a_u16 = mask[:, :, None].astype(np.uint16)
-    depth_rgba = _render_depth_title_layer(fw, fh, hero_word, int(round(fh * 0.34)), assets_dir=assets_dir) if depth_frames > 0 else None
+    depth_rgba = _render_depth_title_layer(fw, fh, hero_word, int(round(fh * 0.25)), assets_dir=assets_dir) if depth_frames > 0 else None
     white_card_bg = np.full((fh, fw, 3), 255, dtype=np.uint8)
     left_card_w = int(round(fw * 0.62))
 
@@ -1835,11 +1835,15 @@ def render_editorial_frame_layout(
             canvas[fy : max(fy, mid_y - open_h), :] = 0
             canvas[min(fy + fh, mid_y + open_h) : fy + fh, :] = 0
 
-        # Subtle fade-to-black tail at end for matte_square / cinema_shutter
-        if style in ("matte_square", "cinema_shutter") and total_frames > fade_tail_frames * 2:
+        # Fade cleanly to pure black for the final ~0.85s quote outro window
+        black_hold = max(1, int(round(fps * 0.85)))
+        fade_ramp = max(1, int(round(fps * 0.45)))
+        if style in ("matte_square", "cinema_shutter", "white_cutout") and total_frames > (black_hold + fade_ramp) * 2:
             rem = total_frames - 1 - idx
-            if rem < fade_tail_frames:
-                scale = max(0.0, rem / float(fade_tail_frames))
+            if rem < black_hold:
+                canvas[:] = 0
+            elif rem < black_hold + fade_ramp:
+                scale = max(0.0, (rem - black_hold) / float(fade_ramp))
                 canvas = (canvas.astype(np.float32) * scale).astype(np.uint8)
 
         return canvas
@@ -1856,6 +1860,7 @@ def render_editorial_frame_layout(
         "y_split": cap_y,
         "y_single": cap_y,
         "cap_x": cap_x,
+        "callout_top_y": max(90, fy - 120) if style == "cinema_shutter" else int(round(target_h * 0.19)),
         "top_hdr_pos": (target_w // 2, top_hdr_y),
         "footer_pos": (target_w // 2, min(target_h - 45, fy + fh + max(32, (target_h - fy - fh) // 3))),
     }

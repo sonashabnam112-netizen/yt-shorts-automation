@@ -394,7 +394,8 @@ def render_short_clip(
             raw_cut, reframed, spec.width, spec.height, face_tracking, show_player_ui=show_glass_player
         )
     elif is_editorial:
-        hero_w = (clip.callout_pairs[0] if clip.callout_pairs else "") or clip.hook_overlay
+        raw_pool = " ".join([*(clip.callout_pairs[:2] or []), clip.hook_overlay or "", clip.title or ""]).upper().split()
+        hero_w = next((w.strip(".,!?:;\"'") for w in raw_pool if len(w.strip(".,!?:;\"'")) >= 5), "MINDSET")
         _, card_is_split, card_fps, layout_meta = render_editorial_frame_layout(
             raw_cut,
             reframed,
@@ -403,7 +404,7 @@ def render_short_clip(
             face_tracking,
             visual_style,
             hero_word=hero_w,
-            show_depth_intro=(settings.kinetic_extras and visual_style in ("matte_square", "cinema_shutter", "hook_bar")),
+            show_depth_intro=(settings.kinetic_extras and visual_style in ("matte_square", "hook_bar") and face_tracking in ("single", "off")),
             assets_dir=settings.assets_dir,
         )
     elif visual_style in simple_renderers:
@@ -478,6 +479,7 @@ def render_short_clip(
             top_hook_duration=clip.duration if show_top_hook else 0.0,
             top_hook_pos=layout_meta.get("top_hdr_pos", (spec.width // 2, int(spec.height * 0.11))),
             top_hook_accent_ass=top_accent,
+            callout_top_y=layout_meta.get("callout_top_y"),
             footer_note=footer_txt,
             footer_duration=clip.duration if footer_txt else 0.0,
             footer_pos=layout_meta.get("footer_pos", (spec.width // 2, int(spec.height * 0.88))),
