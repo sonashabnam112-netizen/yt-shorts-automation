@@ -1307,8 +1307,12 @@ const cfg = {
   minS: 25, maxS: 70, maxC: 0, focus: ""
 };
 
-const SVG_HOST = \`<svg viewBox="0 0 60 80" width="76%" height="84%"><ellipse cx="30" cy="78" rx="22" ry="20" fill="#1e293b"/><circle cx="30" cy="30" r="14" fill="#e2b49a"/><path d="M16 27 C16 14 44 14 44 27 C42 20 18 20 16 27Z" fill="#1e293b"/><rect x="44" y="42" width="12" height="5" rx="2" fill="#0f172a"/><rect x="40" y="40" width="6" height="9" rx="3" fill="#475569"/></svg>\`;
-const SVG_GUEST = \`<svg viewBox="0 0 60 80" width="76%" height="84%"><ellipse cx="30" cy="78" rx="22" ry="20" fill="#0f172a"/><ellipse cx="30" cy="78" rx="8" ry="18" fill="#f472b6" opacity=".55"/><circle cx="30" cy="30" r="14" fill="#d9a58b"/><path d="M17 24 C20 17 40 17 43 24 Z" fill="#cbd5e1"/><rect x="6" y="42" width="12" height="5" rx="2" fill="#0f172a"/><rect x="15" y="40" width="6" height="9" rx="3" fill="#475569"/></svg>\`;
+const SVG_HOST = '<svg viewBox="0 0 60 80" width="76%" height="84%"><ellipse cx="30" cy="78" rx="22" ry="20" fill="#1e293b"/><circle cx="30" cy="30" r="14" fill="#e2b49a"/><path d="M16 27 C16 14 44 14 44 27 C42 20 18 20 16 27Z" fill="#1e293b"/><rect x="44" y="42" width="12" height="5" rx="2" fill="#0f172a"/><rect x="40" y="40" width="6" height="9" rx="3" fill="#475569"/></svg>';
+const SVG_GUEST = '<svg viewBox="0 0 60 80" width="76%" height="84%"><ellipse cx="30" cy="78" rx="22" ry="20" fill="#0f172a"/><ellipse cx="30" cy="78" rx="8" ry="18" fill="#f472b6" opacity=".55"/><circle cx="30" cy="30" r="14" fill="#d9a58b"/><path d="M17 24 C20 17 40 17 43 24 Z" fill="#cbd5e1"/><rect x="6" y="42" width="12" height="5" rx="2" fill="#0f172a"/><rect x="15" y="40" width="6" height="9" rx="3" fill="#475569"/></svg>';
+
+function hEsc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
 
 function toast(msg) {
   const t = document.getElementById("toast");
@@ -1373,11 +1377,11 @@ function renderPreview() {
 
   if (isSplitNow && cfg.aspectRatio !== "16x9") {
     stage.className = "split-stack";
-    stage.innerHTML = \`<div class="split-pane cam-left">\${SVG_HOST}</div><div class="split-pane cam-right">\${SVG_GUEST}</div>\`;
+    stage.innerHTML = '<div class="split-pane cam-left">' + SVG_HOST + '</div><div class="split-pane cam-right">' + SVG_GUEST + '</div>';
   } else {
     stage.className = "cam-single";
     const shift = cfg.faceTracking === "single" && simSpeakerRight ? "-50%" : "0%";
-    stage.innerHTML = \`<div class="cam-pan" style="transform:translateX(\${shift})"><div class="cam-half cam-left">\${SVG_HOST}</div><div class="cam-half cam-right">\${SVG_GUEST}</div></div>\`;
+    stage.innerHTML = '<div class="cam-pan" style="transform:translateX(' + shift + ')"><div class="cam-half cam-left">' + SVG_HOST + '</div><div class="cam-half cam-right">' + SVG_GUEST + '</div></div>';
   }
 
   document.getElementById("neonLine").style.display = (cfg.visualStyle === "neon_seam" && isSplitNow) ? "block" : "none";
@@ -1391,7 +1395,7 @@ function renderPreview() {
   if (cfg.hookMode === "custom" && cfg.hookText.trim()) {
     hk.textContent = cfg.hookText.trim().toUpperCase();
   } else {
-    hk.innerHTML = \`THE REAL <span>STORY</span> INSIDE\`;
+    hk.innerHTML = 'THE REAL <span>STORY</span> INSIDE';
   }
 
   document.getElementById("glassBar").style.display = cfg.visualStyle === "glass_ui" ? "flex" : "none";
@@ -1399,7 +1403,7 @@ function renderPreview() {
 
   const capL = document.getElementById("capLayer");
   capL.style.display = cfg.captionLang === "off" || cfg.captionStyle === "off" ? "none" : "flex";
-  capL.className = \`cap-layer cap-pos-\${cfg.capPos} cap-sz-\${cfg.capSize} cs-\${cfg.captionStyle}\` + (isSplitNow ? " is-split" : "");
+  capL.className = "cap-layer cap-pos-" + cfg.capPos + " cap-sz-" + cfg.capSize + " cs-" + cfg.captionStyle + (isSplitNow ? " is-split" : "");
   renderCaptionWords();
 }
 
@@ -1413,7 +1417,7 @@ function renderCaptionWords() {
     if (cfg.capCase === "upper" || (cfg.capCase === "auto" && isAllCaps)) txt = w.toUpperCase();
     else if (cfg.capCase === "lower") txt = w.toLowerCase();
     const cls = i === actIdx ? "cw act" : (i < actIdx ? "cw done" : "cw");
-    return \`<span class="\${cls}">\${txt}</span>\`;
+    return '<span class="' + cls + '">' + txt + '</span>';
   }).join("");
 }
 
@@ -1439,23 +1443,22 @@ async function apiPost(path, payload) {
 function renderVideos() {
   const q = document.getElementById("vidSearch").value.trim().toLowerCase();
   const list = document.getElementById("vidList");
-  const filtered = videos.filter(v => v.name.toLowerCase().includes(q));
-  if (!filtered.length) {
-    list.innerHTML = \`<div style="font-size:12px;color:var(--muted);padding:8px">No matching videos in Drive Raw_Videos.</div>\`;
+  window._filteredVideos = videos.filter(v => v.name.toLowerCase().includes(q));
+  if (!window._filteredVideos.length) {
+    list.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:8px">No matching videos in Drive Raw_Videos.</div>';
     return;
   }
-  list.innerHTML = filtered.map(v => {
+  list.innerHTML = window._filteredVideos.map((v, idx) => {
     const sel = cfg.fileId === v.id ? "sel" : "";
     const mb = v.size ? Math.round(v.size / 1048576) + " MB" : "";
     const tx = v.transcriptId ? "📝 " : "";
-    return \`<div class="vid-item \${sel}" onclick="pickVideo('\${v.id}')">
-      <div class="vid-name">\${tx}\${v.name}</div><div class="vid-meta">\${mb}</div>
-    </div>\`;
+    return '<div class="vid-item ' + sel + '" onclick="pickVideoIdx(' + idx + ')">' +
+      '<div class="vid-name">' + tx + hEsc(v.name) + '</div><div class="vid-meta">' + mb + '</div></div>';
   }).join("");
 }
 
-function pickVideo(id) {
-  const v = videos.find(x => x.id === id);
+function pickVideoIdx(idx) {
+  const v = (window._filteredVideos || [])[idx];
   if (!v) return;
   cfg.fileId = v.id; cfg.fileName = v.name; cfg.transcriptId = v.transcriptId || "";
   document.getElementById("btnTest").disabled = false;
@@ -1466,12 +1469,12 @@ function pickVideo(id) {
 
 function renderPresets() {
   const box = document.getElementById("presetList");
-  if (!presets.length) { box.innerHTML = \`<div style="font-size:12px;color:var(--muted)">No saved presets yet.</div>\`; return; }
-  box.innerHTML = presets.map(p => \`
-    <div class="vid-item" onclick="loadPreset('\${p.name.replace(/'/g, "\\'")}')">
-      <div class="vid-name">⭐ \${p.name}</div>
-      <div class="vid-meta" onclick="event.stopPropagation();delPreset('\${p.name.replace(/'/g, "\\'")}')">🗑️</div>
-    </div>\`).join("");
+  if (!presets.length) { box.innerHTML = '<div style="font-size:12px;color:var(--muted)">No saved presets yet.</div>'; return; }
+  box.innerHTML = presets.map((p, idx) =>
+    '<div class="vid-item" onclick="loadPresetIdx(' + idx + ')">' +
+    '<div class="vid-name">⭐ ' + hEsc(p.name) + '</div>' +
+    '<div class="vid-meta" onclick="event.stopPropagation();delPresetIdx(' + idx + ')">🗑️</div></div>'
+  ).join("");
 }
 
 async function savePreset() {
@@ -1483,17 +1486,19 @@ async function savePreset() {
   else toast(res.error || "Save failed");
 }
 
-function loadPreset(name) {
-  const p = presets.find(x => x.name === name);
+function loadPresetIdx(idx) {
+  const p = presets[idx];
   if (!p) return;
   Object.assign(cfg, p.cfg);
   syncAllSelectors();
   renderPreview();
-  toast("Loaded: " + name);
+  toast("Loaded: " + p.name);
 }
 
-async function delPreset(name) {
-  const res = await apiPost("/api/presets", { action: "delete", name });
+async function delPresetIdx(idx) {
+  const p = presets[idx];
+  if (!p) return;
+  const res = await apiPost("/api/presets", { action: "delete", name: p.name });
   if (res.ok) { presets = res.presets; renderPresets(); }
 }
 
@@ -1503,7 +1508,7 @@ function syncAllSelectors() {
     if (!parent) return;
     [...parent.children].forEach(c => {
       const oc = c.getAttribute("onclick") || "";
-      c.classList.toggle("sel", oc.includes(\`'\${attrVal}'\`) || oc.includes(\`,\${attrVal},\`) || oc.includes(\`(\${attrVal},\`));
+      c.classList.toggle("sel", oc.includes("'" + attrVal + "'") || oc.includes("," + attrVal + ",") || oc.includes("(" + attrVal + ","));
     });
   };
   syncGroup("arOpts", cfg.aspectRatio);
@@ -1551,7 +1556,7 @@ async function launch(mode) {
     renderVideos();
     renderPresets();
   } else {
-    document.getElementById("vidList").innerHTML = \`<div style="font-size:12px;color:#f87171;padding:8px">\${res.error || "Open from Telegram /start"}</div>\`;
+    document.getElementById("vidList").innerHTML = '<div style="font-size:12px;color:#f87171;padding:8px">' + hEsc(res.error || "Open from Telegram /start") + '</div>';
   }
 })();
 </script>

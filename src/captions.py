@@ -153,6 +153,12 @@ def generate_ass_subtitles(
     box_cap_scale = 0.92 if pos_y_for_time else 1.24
     script_big_size = max(38, int(round(cap_font_size * box_cap_scale)))
     gold_big_size = max(36, int(round(cap_font_size * 0.96)))
+    clean_doc_size = max(36, int(round(cap_font_size * 1.06)))
+    is_dark_caption_ink = preset.primary_color_ass in ("&H00161414&", "&H001A1816&", "&H00271811&")
+    clean_doc_prim = preset.primary_color_ass if is_dark_caption_ink else "&H00FFFFFF&"
+    clean_doc_out_col = "&H00FFFFFF&" if is_dark_caption_ink else "&H55000000&"
+    clean_doc_bord = "0" if is_dark_caption_ink else "2.5"
+    clean_doc_shad = "0" if is_dark_caption_ink else "2"
     callout_size = max(48, int(round(82 * scale_factor)))
     collage_hdr_size = max(46, int(round(82 * v_scale if height >= width else 64 * scale_factor)))
     top_hook_size = max(28, int(round(42 * scale_factor)))
@@ -181,7 +187,7 @@ Style: WhiteStripHdr,Montserrat,{max(28, int(round(40 * scale_factor)))},&H00141
 Style: FooterNote,Noto Sans,{max(20, int(round(26 * scale_factor)))},&H44FFFFFF&,&H000000FF,&H00000000&,&H00000000&,0,0,0,0,100,100,0.5,0,1,0,0,5,30,30,0,1
 Style: BurgundyBox,Montserrat,{max(30, int(round(cap_font_size * 0.92)))},&H00FFFFFF&,&H000000FF,&H0014145C&,&H0014145C&,-1,0,0,0,100,100,0,0,3,14,0,5,40,40,0,1
 Style: RedCallout,Montserrat,{callout_size},&H002A28E5&,&H000000FF,&H00101040&,&H00000000&,-1,0,0,0,94,100,-1.0,0,1,2,2,5,40,40,0,1
-Style: CleanDoc,Noto Sans,{max(28, int(round(46 * scale_factor)))},&H00FFFFFF&,&H000000FF,&H00000000&,&H00000000&,0,0,0,0,100,100,-0.5,0,1,0,3,5,60,60,0,1
+Style: CleanDoc,Noto Sans,{clean_doc_size},{clean_doc_prim},&H000000FF,{clean_doc_out_col},&H00000000&,-1,0,0,0,100,100,-0.4,0,1,{clean_doc_bord},{clean_doc_shad},5,60,60,0,1
 Style: OutroQuote,Montserrat,{max(32, int(round(56 * scale_factor)))},&H00FFFFFF&,&H000000FF,&H00000000&,&H00000000&,-1,0,0,0,100,100,1.2,0,1,0,0,5,60,60,0,1
 
 [Events]
@@ -263,7 +269,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     power_set = {re.sub(r"[^a-zA-Z0-9%$]", "", pw).lower() for pw in (power_words or []) if pw.strip()}
     cx_default = pos_x_override if pos_x_override is not None else (width // 2)
-    cy_default = int(height * 0.72)
+    cy_default = (height // 2) if alignment == 5 else int(height * 0.72)
     hold_cap = 1.45 if pos_y_for_time else 0.85
 
     def _xy(t_mid: float) -> tuple[int, int]:
@@ -427,14 +433,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     )
 
         elif caption_style == "clean_doc":
-            for _, group, active_idx, w_start, w_end in _iter_word_events(words, grp_size, hold_cap, cap_end_cutoff):
-                if active_idx != 0:
+            # Build strictly non-overlapping group intervals from monotonic _iter_word_events
+            clean_groups: dict[int, list] = {}
+            for g_idx, group, _, w_start, w_end in _iter_word_events(words, grp_size, hold_cap, cap_end_cutoff):
+                if g_idx not in clean_groups:
+                    clean_groups[g_idx] = [group, w_start, w_end]
+                else:
+                    clean_groups[g_idx][2] = max(clean_groups[g_idx][2], w_end)
+            for group, g_start, g_end in clean_groups.values():
+                if g_end <= g_start:
                     continue
-                g_end = min(group[-1].end + hold_cap, w_start + 3.2)
-                x, y = _xy((w_start + g_end) / 2.0)
+                x, y = _xy((g_start + g_end) / 2.0)
                 phrase = " ".join(_esc_ass(t.word) for t in group)
                 events.append(
-                    f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(max(w_end, g_end))},CleanDoc,,0,0,0,,{{\\an5\\pos({x},{y})\\fad(120,75)}}{phrase}"
+                    f"Dialogue: 1,{_ass_time(g_start)},{_ass_time(g_end)},CleanDoc,,0,0,0,,{{\\an5\\pos({x},{y})\\fad(65,45)}}{phrase}"
                 )
 
         elif caption_style == "decode":

@@ -403,6 +403,10 @@ def render_short_clip(
         "reaction_pip": render_reaction_pip_layout,
         "neon_seam": render_neon_seam_layout,
     }
+    want_hook_bar = settings.hook_mode in ("on", "custom") or (
+        settings.hook_mode == "auto"
+        and (visual_style == "hook_bar" or (caption_style in ("neon_green", "gold_tier") and visual_style in ("crop", "blur")))
+    )
     if is_glass:
         _, card_is_split, card_fps, layout_meta = render_glass_layout(
             raw_cut, reframed, spec.width, spec.height, face_tracking, show_player_ui=show_glass_player
@@ -420,6 +424,7 @@ def render_short_clip(
             hero_word=hero_w,
             show_depth_intro=(settings.kinetic_extras and visual_style in ("matte_square", "hook_bar") and face_tracking in ("single", "off")),
             assets_dir=settings.assets_dir,
+            has_top_hook=want_hook_bar,
         )
     elif visual_style in simple_renderers:
         _, card_is_split, card_fps, layout_meta = simple_renderers[visual_style](
@@ -443,10 +448,6 @@ def render_short_clip(
 
     # 3. Captions + Kinetic Typography + UI Overlays + Final Export
     ass_path: Optional[Path] = None
-    want_hook_bar = settings.hook_mode in ("on", "custom") or (
-        settings.hook_mode == "auto"
-        and (visual_style == "hook_bar" or (caption_style in ("neon_green", "gold_tier") and visual_style in ("crop", "blur")))
-    )
     has_style_chrome = show_glass_player or is_collage or want_hook_bar or visual_style in ("cinema_shutter", "matte_square", "white_cutout")
     if caption_lang != "off" or has_style_chrome:
         words, segs = ([], [])

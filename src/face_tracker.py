@@ -206,9 +206,57 @@ def _analyze_active_speaker_centers(
     return [tr[0] for tr in _analyze_active_speaker_tracks(video_path, fps, total_frames)]
 
 
+def _smooth_split_timeline(timeline: list[dict], fps: float = 30.0) -> list[dict]:
+    """Suppress brief false split flashes (<0.55s) and bridge momentary single-face dropouts (<0.35s)."""
+    n = len(timeline)
+    if n <= 2:
+        return timeline
+
+    out = list(timeline)
+    min_split_len = max(8, int(round(fps * 0.55)))
+    min_drop_len = max(4, int(round(fps * 0.35)))
+
+    def _runs(seq: list[dict]) -> list[tuple[str, int, int]]:
+        runs: list[tuple[str, int, int]] = []
+        s = 0
+        for i in range(1, len(seq)):
+            if seq[i]["mode"] != seq[s]["mode"]:
+                runs.append((seq[s]["mode"], s, i))
+                s = i
+        runs.append((seq[s]["mode"], s, len(seq)))
+        return runs
+
+    # Pass 1: Bridge short 'single' dropouts inside active 'split' stretches
+    for mode, a, b in _runs(out):
+        if mode == "single" and (b - a) < min_drop_len and a > 0 and b < n:
+            if out[a - 1]["mode"] == "split" and out[b]["mode"] == "split":
+                span = max(1, b - a + 1)
+                sa, sb = out[a - 1], out[b]
+                for k in range(a, b):
+                    t = (k - a + 1) / span
+                    out[k] = {
+                        "mode": "split",
+                        "lx": sa["lx"] + t * (sb["lx"] - sa["lx"]),
+                        "ly": sa["ly"] + t * (sb["ly"] - sa["ly"]),
+                        "rx": sa["rx"] + t * (sb["rx"] - sa["rx"]),
+                        "ry": sa["ry"] + t * (sb["ry"] - sa["ry"]),
+                    }
+
+    # Pass 2: Suppress brief phantom 'split' islands (e.g. false frame-0/poster detections)
+    for mode, a, b in _runs(out):
+        if mode == "split" and (b - a) < min_split_len:
+            repl = out[b] if (b < n and out[b]["mode"] == "single") else (out[a - 1] if a > 0 else {"mode": "single", "cx": 0.5, "cy": 0.45})
+            if repl.get("mode") == "single":
+                for k in range(a, b):
+                    out[k] = dict(repl)
+
+    return out
+
+
 def _analyze_split_timeline(
     video_path: Path,
     total_frames: int,
+    fps: float = 30.0,
 ) -> list[dict]:
     """
     Per-frame layout timeline for 'split' mode:
@@ -224,7 +272,7 @@ def _analyze_split_timeline(
     has_first_detection = False
     non_split_streak = 0
 
-    with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.55) as detector:
+    with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.62) as detector:
         idx = 0
         while True:
             ok, frame = cap.read()
@@ -256,7 +304,7 @@ def _analyze_split_timeline(
                     has_two_real_faces = (
                         len(pts) >= 2
                         and abs(pts[0][0] - pts[1][0]) >= 0.22
-                        and pts[1][2] >= pts[0][2] * 0.25
+                        and pts[1][2] >= pts[0][2] * 0.30
                     )
                     if has_two_real_faces:
                         has_first_detection = True
@@ -302,7 +350,7 @@ def _analyze_split_timeline(
             idx += 1
 
     cap.release()
-    return timeline
+    return _smooth_split_timeline(timeline, fps=fps)
 
 
 def _crop_box_around(
@@ -432,7 +480,7 @@ def render_tracked_crop(
     split_timeline: list[dict] = []
     single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
-        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+        split_timeline = _analyze_split_timeline(input_clip, total_frames, fps=fps)
     elif mode == "single":
         single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
@@ -449,7 +497,7 @@ def render_tracked_crop(
             if st["mode"] == "split":
                 half_h = target_h // 2
                 top = _crop_box_around(
-                    frame, st["lx"], st["ly"], target_w, half_h, max_width_frac=0.48, x_bounds=(0.0, 0.495)
+                    frame, st["lx"], st["ly"], target_w, half_h, max_width_frac=0.48, x_bounds=(0.0, 0.495), anchor_y=0.45
                 )
                 bottom = _crop_box_around(
                     frame,
@@ -459,6 +507,7 @@ def render_tracked_crop(
                     target_h - half_h,
                     max_width_frac=0.48,
                     x_bounds=(0.505, 1.0),
+                    anchor_y=0.45,
                 )
                 return np.vstack([top, bottom])
             return _crop_box_around(frame, st["cx"], st["cy"], target_w, target_h, anchor_y=0.38)
@@ -559,7 +608,7 @@ def render_card_layout(
     split_timeline: list[dict] = []
     single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
-        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+        split_timeline = _analyze_split_timeline(input_clip, total_frames, fps=fps)
     elif mode == "single":
         single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
@@ -740,7 +789,7 @@ def render_glass_layout(
     split_timeline: list[dict] = []
     single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
-        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+        split_timeline = _analyze_split_timeline(input_clip, total_frames, fps=fps)
     elif mode == "single":
         single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
@@ -1059,7 +1108,7 @@ def render_collage_layout(
     split_timeline: list[dict] = []
     single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
-        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+        split_timeline = _analyze_split_timeline(input_clip, total_frames, fps=fps)
     elif mode == "single":
         single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
@@ -1277,7 +1326,7 @@ def _prepare_tracking_context(
     split_timeline: list[dict] = []
     single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
-        split_timeline = _analyze_split_timeline(input_clip, total_frames)
+        split_timeline = _analyze_split_timeline(input_clip, total_frames, fps=fps)
     elif mode == "single":
         single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
@@ -1815,6 +1864,7 @@ def render_editorial_frame_layout(
     hero_word: str = "",
     show_depth_intro: bool = False,
     assets_dir: Optional[Path] = None,
+    has_top_hook: bool = True,
 ) -> tuple[Path, list[bool], float, dict]:
     """
     Unified renderer for:
@@ -1854,16 +1904,19 @@ def render_editorial_frame_layout(
         cap_y = fy + fh // 2
     else:  # hook_bar
         fw = target_w
-        fh = int(round(target_h * 0.78)) if not is_landscape else target_h
+        if is_landscape:
+            fh = target_h
+        else:
+            fh = int(round(target_h * (0.76 if has_top_hook else 0.90)))
         fx, fy = 0, (target_h - fh) // 2
         mask = np.full((fh, fw), 255, dtype=np.uint8)
         # Feathered top & bottom edge alpha fade (subtle so chin/forehead stay crisp)
-        feather_px = max(24, int(round(fh * 0.055)))
+        feather_px = max(24, int(round(fh * 0.05)))
         if not is_landscape:
             ramp = np.linspace(0.0, 255.0, feather_px, dtype=np.float32)[:, None]
             mask[:feather_px, :] = ramp.astype(np.uint8)
             mask[-feather_px:, :] = ramp[::-1].astype(np.uint8)
-        cap_y = int(round(target_h * 0.68))
+        cap_y = min(fy + fh - int(round(fh * 0.12)), int(round(target_h * 0.80)))
 
     a_u16 = mask[:, :, None].astype(np.uint16)
     depth_rgba = _render_depth_title_layer(fw, fh, hero_word, int(round(fh * 0.25)), assets_dir=assets_dir) if depth_frames > 0 else None
@@ -1878,8 +1931,9 @@ def render_editorial_frame_layout(
             xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
             xbr = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
             inner = np.zeros((fh, fw, 3), dtype=np.uint8)
-            inner[:hh, :] = _crop_box_around(frame, lx, ly, fw, hh, max_width_frac=0.50, x_bounds=xbl, anchor_y=0.38)
-            inner[hh:, :] = _crop_box_around(frame, rx, ry, fw, fh - hh, max_width_frac=0.50, x_bounds=xbr, anchor_y=0.38)
+            inner[:hh, :] = _crop_box_around(frame, lx, ly, fw, hh, max_width_frac=0.50, x_bounds=xbl, anchor_y=0.46)
+            inner[hh:, :] = _crop_box_around(frame, rx, ry, fw, fh - hh, max_width_frac=0.50, x_bounds=xbr, anchor_y=0.46)
+            inner[max(0, hh - 2) : min(fh, hh + 2), :] = (10, 10, 14)
         elif style == "white_cutout":
             subj_w = left_card_w
             subj = _crop_box_around(frame, scx, scy, subj_w, fh, x_bounds=(slo, shi), anchor_y=0.36)
@@ -1984,16 +2038,16 @@ def apply_universal_frame_effects(
         if corner_a is not None:
             out = ((out.astype(np.uint16) * corner_a) // 255).astype(np.uint8)
         if reveal == "shutter" and idx < shutter_frames:
-            prog = (idx + 1) / float(shutter_frames)
-            u = 1.0 - (1.0 - prog) ** 2
-            open_h = int(round(target_h * 0.5 * u))
+            prog = idx / float(max(1, shutter_frames - 1))
+            u = prog * prog * (3.0 - 2.0 * prog)
+            open_h = max(3, int(round(target_h * 0.5 * u)))
             mid_y = target_h // 2
             if out is frame:
                 out = frame.copy()
             out[: max(0, mid_y - open_h), :] = 0
             out[min(target_h, mid_y + open_h) :, :] = 0
         elif reveal == "slide" and idx < slide_frames:
-            prog = (idx + 1) / float(slide_frames)
+            prog = idx / float(max(1, slide_frames - 1))
             u = 1.0 - (1.0 - prog) ** 3
             shift_y = int(round(target_h * 0.35 * (1.0 - u)))
             if shift_y > 0:
