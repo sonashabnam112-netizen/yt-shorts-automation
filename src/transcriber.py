@@ -334,21 +334,29 @@ def transcribe_video_groq(video_path: Path, work_dir: Path, settings: Settings) 
 
         raw_segs = data.get("segments", [])
         if raw_segs:
-            for seg in raw_segs:
+            sorted_words = sorted(chunk_words, key=lambda w: (w.start, w.end))
+            w_cursor = 0
+            n_words = len(sorted_words)
+            for s_idx, seg in enumerate(raw_segs):
                 s_start = float(seg["start"]) + offset
                 s_end = float(seg["end"]) + offset
+                next_start = float(raw_segs[s_idx + 1]["start"]) + offset if (s_idx + 1) < len(raw_segs) else float("inf")
+                cutoff_end = (s_end + next_start) * 0.5 if next_start < s_end + 0.35 else (s_end + 0.15)
                 txt = str(seg.get("text", "")).strip()
                 if not txt or s_end <= s_start:
                     continue
-                seg_words = [
-                    WordTimestamp(
-                        word=w.word,
-                        start=max(s_start, w.start),
-                        end=min(s_end + 0.2, max(w.start + 0.05, w.end)),
-                    )
-                    for w in chunk_words
-                    if w.start >= s_start - 0.15 and w.start < s_end + 0.15
-                ]
+                seg_words: list[WordTimestamp] = []
+                while w_cursor < n_words and sorted_words[w_cursor].start < cutoff_end:
+                    w = sorted_words[w_cursor]
+                    if w.start >= s_start - 0.15:
+                        seg_words.append(
+                            WordTimestamp(
+                                word=w.word,
+                                start=max(s_start, w.start),
+                                end=min(s_end + 0.2, max(w.start + 0.05, w.end)),
+                            )
+                        )
+                    w_cursor += 1
                 if not seg_words and chunk_words:
                     seg_words = _synthesize_words_for_segment(txt, s_start, s_end)
                 all_segments.append(
@@ -409,7 +417,13 @@ def get_clip_caption_words(
         sliced_words.extend(seg_words)
 
     if full_transcript.has_word_timestamps and sliced_words:
-        return sliced_words, sliced_segs
+        deduped: list[WordTimestamp] = []
+        for w in sorted(sliced_words, key=lambda x: (x.start, x.end)):
+            if deduped and w.word.strip().lower() == deduped[-1].word.strip().lower() and abs(w.start - deduped[-1].start) <= 0.10:
+                deduped[-1] = WordTimestamp(word=deduped[-1].word, start=deduped[-1].start, end=max(deduped[-1].end, w.end))
+                continue
+            deduped.append(w)
+        return deduped, sliced_segs
 
     # Try clip-level Groq Whisper for crisp word-by-word captions
     clip_audio = clip_video_path.with_suffix(".mp3")

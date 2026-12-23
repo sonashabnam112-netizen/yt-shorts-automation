@@ -47,7 +47,15 @@ def _load_font(assets_dir: Optional[Path], names: tuple[str, ...], size: int) ->
     for p in paths:
         if p.exists():
             try:
-                return ImageFont.truetype(str(p), size)
+                ft = ImageFont.truetype(str(p), size)
+                try:
+                    axes = ft.get_variation_axes()
+                    if axes:
+                        vals = [750 if ax.get("tag") == b"wght" or ax.get("name") == b"Weight" else ax.get("default", 0) for ax in axes]
+                        ft.set_variation_by_axes(vals)
+                except Exception:
+                    pass
+                return ft
             except OSError:
                 continue
     return ImageFont.load_default()
@@ -93,11 +101,12 @@ def _render_ribbon_image(
     style: str,
     assets_dir: Optional[Path],
     cx_center: int,
+    size_scale: float = 1.0,
 ) -> Image.Image:
     """Render one transparent RGBA caption strip centered horizontally at cx_center."""
     img = Image.new("RGBA", (width, strip_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    sf = width / 1080.0
+    sf = (width / 1080.0) * max(0.70, min(1.35, size_scale))
     cy = strip_h // 2
 
     if style == "marker_lavender":
@@ -113,7 +122,7 @@ def _render_ribbon_image(
         font_names, base_px = ("CourierPrime-Bold.ttf", "JetBrainsMono.ttf", "Montserrat.ttf"), max(30, int(round(48 * sf)))
         disp = list(tokens[: active_idx + 1])
     elif style == "backdrop":
-        font_names, base_px = ("PlayfairDisplay-Italic.ttf", "Montserrat.ttf"), max(34, int(round(56 * sf)))
+        font_names, base_px = ("PlayfairDisplay-BoldItalic.ttf", "PlayfairDisplay-Italic.ttf", "Montserrat.ttf"), max(38, int(round(62 * sf)))
         disp = list(tokens)
     elif style == "comic_bubble":
         font_names, base_px = ("Montserrat.ttf", "BebasNeue.ttf"), max(32, int(round(52 * sf)))
@@ -257,8 +266,8 @@ def _render_ribbon_image(
             draw.text((w_cx, cy), w_txt, font=font, fill=ink, anchor="mm")
 
         elif style == "backdrop":
-            ink = (253, 232, 74, 255) if is_act else (230, 206, 62, 225)
-            draw.text((w_cx + 2, cy + 2), w_txt, font=font, fill=(0, 0, 0, 180), anchor="mm")
+            ink = (253, 224, 48, 255) if is_act else (238, 210, 56, 235)
+            draw.text((w_cx + 2, cy + 2), w_txt, font=font, fill=(0, 0, 0, 210), anchor="mm")
             draw.text((w_cx, cy), w_txt, font=font, fill=ink, anchor="mm")
 
         cursor_x += tw + space_w + extra_pad_gap
@@ -285,12 +294,13 @@ def render_pillow_caption_overlay(
     pos_x_override: Optional[int] = None,
     max_end_sec: Optional[float] = None,
     assets_dir: Optional[Path] = None,
+    size_scale: float = 1.0,
 ) -> Path:
     """Composite crisp Pillow RGBA caption ribbons smoothly onto video slices while preserving audio."""
     if not words and not segments:
         return input_video
 
-    strip_h = max(170, int(round(height * 0.145)))
+    strip_h = max(170, int(round(height * 0.145 * max(0.95, size_scale))))
     cx_center = pos_x_override if pos_x_override is not None else (width // 2)
     cy_default = int(round(height * 0.74))
     hold_cap = 1.45 if pos_y_for_time else 0.85
@@ -302,7 +312,7 @@ def render_pillow_caption_overlay(
             yc = pos_y_for_time(t_mid) if pos_y_for_time else cy_default
             y0 = max(0, min(height - strip_h, int(round(yc - strip_h // 2))))
             toks = [t.word for t in group]
-            rgba_pil = _render_ribbon_image(width, strip_h, toks, active_idx, style, assets_dir, cx_center)
+            rgba_pil = _render_ribbon_image(width, strip_h, toks, active_idx, style, assets_dir, cx_center, size_scale=size_scale)
             arr = np.array(rgba_pil, dtype=np.uint8)
             bgr = arr[:, :, [2, 1, 0]].astype(np.uint16)
             a_u16 = arr[:, :, 3:4].astype(np.uint16)
@@ -319,7 +329,7 @@ def render_pillow_caption_overlay(
             toks = seg.text.strip().split()[:4]
             if not toks:
                 continue
-            rgba_pil = _render_ribbon_image(width, strip_h, toks, len(toks) - 1, style, assets_dir, cx_center)
+            rgba_pil = _render_ribbon_image(width, strip_h, toks, len(toks) - 1, style, assets_dir, cx_center, size_scale=size_scale)
             arr = np.array(rgba_pil, dtype=np.uint8)
             bgr = arr[:, :, [2, 1, 0]].astype(np.uint16)
             a_u16 = arr[:, :, 3:4].astype(np.uint16)

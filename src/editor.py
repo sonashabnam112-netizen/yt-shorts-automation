@@ -19,6 +19,7 @@ from src.config import (
     resolve_aspect_and_style,
 )
 from src.face_tracker import (
+    apply_universal_frame_effects,
     render_card_layout,
     render_collage_layout,
     render_debate_glow_layout,
@@ -32,6 +33,8 @@ from src.face_tracker import (
 )
 from src.transcriber import (
     TranscriptResult,
+    TranscriptSegment,
+    WordTimestamp,
     get_clip_caption_words,
     maybe_transliterate_to_hinglish,
 )
@@ -180,8 +183,10 @@ def _apply_overlays_and_finalize(
     preset: EditingPreset,
     settings: Settings,
 ) -> None:
-    """Burn ASS captions/hook, apply optional watermark & background music, compress cleanly."""
+    """Burn ASS captions/hook, apply fade reveal, optional watermark & background music, compress cleanly."""
     filters: list[str] = []
+    if settings.reveal_effect == "fade":
+        filters.append("fade=t=in:st=0:d=0.55")
     if ass_path is not None:
         # Escape path characters for FFmpeg ass filter
         escaped_ass = str(ass_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
@@ -365,6 +370,14 @@ def render_short_clip(
     else:
         preset = settings.get_preset()
 
+    size_mul = {"sm": 0.82, "md": 1.0, "lg": 1.22}.get(settings.caption_size, 1.0)
+    preset = replace(
+        preset,
+        font_size=max(24, int(round(preset.font_size * size_mul))),
+        watermark_text=settings.watermark_text or preset.watermark_text,
+        enable_loudnorm=settings.enable_loudnorm,
+    )
+
     spec = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9x16"])
 
     clip_work = out_dir / f"tmp_clip_{clip.index:02d}"
@@ -417,18 +430,44 @@ def render_short_clip(
     else:
         _apply_ffmpeg_aspect(raw_cut, reframed, aspect_ratio, visual_style, spec.width, spec.height)
 
+    # 2b. Universal post-reframe filters (reveal shutter/slide, rounded corners, color grade across ANY aspect ratio)
+    reframed = apply_universal_frame_effects(
+        reframed,
+        clip_work / "02b_fx.mp4",
+        spec.width,
+        spec.height,
+        reveal=settings.reveal_effect,
+        corner_radius=settings.corner_radius,
+        color_grade=settings.color_grade,
+    )
+
     # 3. Captions + Kinetic Typography + UI Overlays + Final Export
     ass_path: Optional[Path] = None
-    has_style_chrome = show_glass_player or is_collage or visual_style in ("hook_bar", "cinema_shutter", "matte_square", "white_cutout")
+    want_hook_bar = settings.hook_mode in ("on", "custom") or (
+        settings.hook_mode == "auto"
+        and (visual_style == "hook_bar" or (caption_style in ("neon_green", "gold_tier") and visual_style in ("crop", "blur")))
+    )
+    has_style_chrome = show_glass_player or is_collage or want_hook_bar or visual_style in ("cinema_shutter", "matte_square", "white_cutout")
     if caption_lang != "off" or has_style_chrome:
         words, segs = ([], [])
         if caption_lang != "off" and caption_style != "off":
             words, segs = get_clip_caption_words(raw_cut, clip.start_sec, clip.end_sec, transcript, settings)
             # Auto-convert any Hindi/Urdu script to Roman Hinglish while leaving English untouched
             words, segs = maybe_transliterate_to_hinglish(words, segs, settings)
+            if settings.caption_case == "upper":
+                words = [WordTimestamp(word=w.word.upper(), start=w.start, end=w.end) for w in words]
+                segs = [TranscriptSegment(start=s.start, end=s.end, text=s.text.upper(), words=words) for s in segs]
+            elif settings.caption_case == "lower":
+                words = [WordTimestamp(word=w.word.lower(), start=w.start, end=w.end) for w in words]
+                segs = [TranscriptSegment(start=s.start, end=s.end, text=s.text.lower(), words=words) for s in segs]
 
         pos_y_fn = None
-        if is_collage:
+        if settings.caption_position in ("top", "mid", "low"):
+            pos_frac = {"top": 0.22, "mid": 0.50, "low": 0.78}[settings.caption_position]
+            fixed_cy = int(round(spec.height * pos_frac))
+            pos_y_fn = lambda _t, y=fixed_cy: y
+            align, margin_v = 5, 0
+        elif is_collage:
             cap_y = int(layout_meta.get("cap_y", int(spec.height * 0.895)))
             pos_y_fn = lambda _t, y=cap_y: y
             align, margin_v = 5, 0
@@ -449,8 +488,12 @@ def render_short_clip(
         else:
             align, margin_v = 2, None
 
-        show_top_hook = visual_style == "hook_bar" or (caption_style in ("neon_green", "gold_tier") and visual_style in ("crop", "blur"))
         top_accent = "&H004538F0&" if caption_style == "neon_green" else "&H004CC8FF&"
+        top_hook_txt = (
+            settings.custom_hook_text
+            if (settings.hook_mode == "custom" and settings.custom_hook_text)
+            else (clip.hook_overlay or clip.title)
+        )
         outro_txt = (clip.hook_overlay or clip.title) if (settings.kinetic_extras and visual_style in ("cinema_shutter", "matte_square", "white_cutout")) else ""
         footer_txt = "Save for later" if visual_style == "cinema_shutter" else ""
 
@@ -476,8 +519,8 @@ def render_short_clip(
             collage_header=(clip.hook_overlay or clip.title) if is_collage else "",
             collage_duration_sec=clip.duration if is_collage else 0.0,
             collage_hdr_pos=layout_meta.get("top_hdr_pos", (spec.width // 2, int(spec.height * 0.095))),
-            top_hook_hdr=(clip.hook_overlay or clip.title) if show_top_hook else "",
-            top_hook_duration=clip.duration if show_top_hook else 0.0,
+            top_hook_hdr=top_hook_txt if want_hook_bar else "",
+            top_hook_duration=clip.duration if want_hook_bar else 0.0,
             top_hook_pos=layout_meta.get("top_hdr_pos", (spec.width // 2, int(spec.height * 0.11))),
             top_hook_accent_ass=top_accent,
             callout_top_y=layout_meta.get("callout_top_y"),
@@ -503,6 +546,7 @@ def render_short_clip(
                 pos_x_override=layout_meta.get("cap_x"),
                 max_end_sec=max_end,
                 assets_dir=settings.assets_dir,
+                size_scale=size_mul,
             )
             reframed = pillow_out
 

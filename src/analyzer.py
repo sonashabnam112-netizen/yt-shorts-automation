@@ -165,12 +165,14 @@ def _build_clip_prompt(
     min_clip_sec: int,
     max_clip_sec: int,
     caption_mode: str,
+    topic_focus: str = "",
 ) -> str:
     lang_hint = (
         "Write hook_overlay, title, and description in natural Hinglish or English matching the speaker."
         if caption_mode == "hinglish"
         else "Write hook_overlay, title, and description in punchy English."
     )
+    focus_line = f"\n8. CREATOR PRIORITY FOCUS: Prioritize moments specifically matching this instruction: {topic_focus}" if topic_focus.strip() else ""
     return f"""You are a senior YouTube Shorts & Instagram Reels editor.
 Analyze the timestamped transcript window below (full video duration: {total_duration:.1f} seconds).
 
@@ -185,7 +187,7 @@ STRICT CLIP QUALITY & STANDALONE MEANING RULES:
 4. CLEAN ENDING: End cleanly on a complete final sentence/takeaway BEFORE the speakers move to a new topic or ask an unrelated follow-up question.
 5. Do NOT pick overlapping time ranges.
 6. Only include clips scoring >= 7.5 out of 10 on standalone clarity + viral retention.
-7. {lang_hint}
+7. {lang_hint}{focus_line}
 
 Return ONLY valid JSON matching this exact schema:
 {{
@@ -195,7 +197,7 @@ Return ONLY valid JSON matching this exact schema:
       "end_sec": 176.0,
       "score": 9.2,
       "self_contained_reason": "1 short sentence explaining the clear topic, hook, and complete payoff inside this clip",
-      "hook_overlay": "Max 7 words punchy top banner hook",
+      "hook_overlay": "4 to 6 complete punchy words for top hook (never end on prepositions like at/to/in)",
       "power_words": ["limit", "obstacles", "mindset", "discipline"],
       "callout_pairs": ["NO EXCUSES", "6 MONTHS", "LOCK IN"],
       "title": "Catchy Shorts/Reels title (max 70 chars)",
@@ -424,6 +426,7 @@ def find_viral_clips(
             settings.min_clip_sec,
             settings.max_clip_sec,
             caption_mode,
+            topic_focus=settings.topic_focus,
         )
         parsed = None
         if gemini_available:

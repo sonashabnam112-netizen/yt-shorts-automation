@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -302,6 +303,17 @@ class Settings:
 
     work_dir: Path
     assets_dir: Path
+    reveal_effect: str = "none"
+    corner_radius: int = 0
+    color_grade: str = "natural"
+    caption_position: str = "auto"
+    caption_size: str = "md"
+    caption_case: str = "auto"
+    watermark_text: str = ""
+    topic_focus: str = ""
+    hook_mode: str = "auto"
+    custom_hook_text: str = ""
+    enable_loudnorm: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -309,7 +321,44 @@ class Settings:
         work_dir = Path(os.getenv("WORK_DIR", root / "work"))
         work_dir.mkdir(parents=True, exist_ok=True)
         run_mode = os.getenv("INPUT_RUN_MODE", os.getenv("RUN_MODE", "full")).strip().lower()
-        k_extras = os.getenv("INPUT_KINETIC_EXTRAS", os.getenv("KINETIC_EXTRAS", "on")).strip().lower()
+        raw_studio = os.getenv("INPUT_STUDIO_CONFIG", os.getenv("INPUT_KINETIC_EXTRAS", os.getenv("KINETIC_EXTRAS", "on"))).strip()
+        sc: dict = {}
+        if raw_studio.startswith("{"):
+            try:
+                parsed = json.loads(raw_studio)
+                if isinstance(parsed, dict):
+                    sc = parsed
+            except Exception:
+                sc = {}
+            k_raw = str(sc.get("kx", "on")).strip().lower()
+        else:
+            k_raw = raw_studio.lower()
+
+        min_s = int(sc.get("min_s") or os.getenv("MIN_CLIP_SEC", "25"))
+        max_s = int(sc.get("max_s") or os.getenv("MAX_CLIP_SEC", "70"))
+        min_s = max(12, min(min_s, 120))
+        max_s = max(min_s + 5, min(max_s, 180))
+        max_c = int(sc.get("max_c") if sc.get("max_c") is not None else (os.getenv("MAX_CLIPS", "0") or 0))
+        reveal = str(sc.get("reveal", "none")).strip().lower()
+        if reveal not in ("none", "shutter", "fade", "slide"):
+            reveal = "none"
+        corners = max(0, min(80, int(sc.get("corners", 0) or 0)))
+        grade = str(sc.get("grade", "natural")).strip().lower()
+        if grade not in ("natural", "moody", "vintage"):
+            grade = "natural"
+        cap_pos = str(sc.get("cap_pos", "auto")).strip().lower()
+        if cap_pos not in ("auto", "top", "mid", "low"):
+            cap_pos = "auto"
+        cap_size = str(sc.get("cap_size", "md")).strip().lower()
+        if cap_size not in ("sm", "md", "lg"):
+            cap_size = "md"
+        cap_case = str(sc.get("cap_case", "auto")).strip().lower()
+        if cap_case not in ("auto", "upper", "lower"):
+            cap_case = "auto"
+        hook_mode = str(sc.get("hook", "auto")).strip().lower()
+        if hook_mode not in ("auto", "on", "off", "custom"):
+            hook_mode = "auto"
+
         return cls(
             gdrive_client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
             gdrive_client_secret=os.environ["GDRIVE_CLIENT_SECRET"].strip(),
@@ -323,14 +372,25 @@ class Settings:
             groq_whisper_model=os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3").strip(),
             telegram_bot_token=os.environ["TELEGRAM_BOT_TOKEN"].strip(),
             allowed_telegram_user_id=os.environ["ALLOWED_TELEGRAM_USER_ID"].strip(),
-            max_clips=int(os.getenv("MAX_CLIPS", "0") or 0),
-            min_clip_sec=int(os.getenv("MIN_CLIP_SEC", "25")),
-            max_clip_sec=int(os.getenv("MAX_CLIP_SEC", "70")),
+            max_clips=max(0, max_c),
+            min_clip_sec=min_s,
+            max_clip_sec=max_s,
             editing_preset=os.getenv("EDITING_PRESET", "hormozi_default").strip(),
             test_run=(run_mode == "test"),
-            kinetic_extras=(k_extras not in ("off", "false", "0", "no")),
+            kinetic_extras=(k_raw not in ("off", "false", "0", "no")),
             work_dir=work_dir,
             assets_dir=root / "assets",
+            reveal_effect=reveal,
+            corner_radius=corners,
+            color_grade=grade,
+            caption_position=cap_pos,
+            caption_size=cap_size,
+            caption_case=cap_case,
+            watermark_text=str(sc.get("wm", "")).strip()[:40],
+            topic_focus=str(sc.get("focus", "")).strip()[:200],
+            hook_mode=hook_mode,
+            custom_hook_text=str(sc.get("hook_txt", "")).strip()[:60],
+            enable_loudnorm=bool(sc.get("norm", True)),
         )
 
     def get_preset(self) -> EditingPreset:

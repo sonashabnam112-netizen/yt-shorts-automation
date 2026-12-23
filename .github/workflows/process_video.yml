@@ -48,7 +48,7 @@ on:
         default: "english:hormozi"
         type: string
       kinetic_extras:
-        description: Depth Text-Behind-Speaker intro + blackout quote outro (on/off)
+        description: Studio JSON config or legacy on/off for depth intro & outro
         required: false
         default: "on"
         type: string
@@ -85,6 +85,7 @@ jobs:
           mkdir -p assets/fonts
           curl -fsSL "https://github.com/google/fonts/raw/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf" -o assets/fonts/Montserrat.ttf || true
           curl -fsSL "https://github.com/google/fonts/raw/main/ofl/playfairdisplay/PlayfairDisplay-Italic%5Bwght%5D.ttf" -o assets/fonts/PlayfairDisplay-Italic.ttf || true
+          curl -fsSL "https://github.com/google/fonts/raw/main/ofl/playfairdisplay/static/PlayfairDisplay-BoldItalic.ttf" -o assets/fonts/PlayfairDisplay-BoldItalic.ttf || true
           curl -fsSL "https://github.com/google/fonts/raw/main/ofl/dancingscript/DancingScript%5Bwght%5D.ttf" -o assets/fonts/DancingScript.ttf || true
           curl -fsSL "https://github.com/google/fonts/raw/main/ofl/bebasneue/BebasNeue-Regular.ttf" -o assets/fonts/BebasNeue.ttf || true
           curl -fsSL "https://github.com/google/fonts/raw/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf" -o assets/fonts/JetBrainsMono.ttf || true
@@ -115,6 +116,7 @@ jobs:
           INPUT_VISUAL_STYLE: ${{ inputs.visual_style }}
           INPUT_CAPTION_MODE: ${{ inputs.caption_mode }}
           INPUT_KINETIC_EXTRAS: ${{ inputs.kinetic_extras }}
+          INPUT_STUDIO_CONFIG: ${{ inputs.kinetic_extras }}
           INPUT_RUN_MODE: ${{ inputs.run_mode }}
           INPUT_CHAT_ID: ${{ inputs.chat_id }}
         run: |

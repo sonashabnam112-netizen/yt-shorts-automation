@@ -12,8 +12,9 @@ import mediapipe as mp
 import numpy as np
 
 SAMPLE_EVERY_N_FRAMES = 4
-EMA_ALPHA = 0.18
-SPEAKER_SWITCH_COOLDOWN_SEC = 0.45
+EMA_ALPHA = 0.14
+SPEAKER_SWITCH_COOLDOWN_SEC = 0.85
+GLIDE_DURATION_SEC = 0.42
 SCENE_CUT_MAD_THRESHOLD = 18.0
 SNAP_DISTANCE_THRESHOLD = 0.20
 
@@ -43,27 +44,40 @@ def _face_center_xy(landmarks) -> tuple[float, float]:
     return sum(xs) / len(xs), sum(ys) / len(ys)
 
 
-def _analyze_active_speaker_centers(
+def _analyze_active_speaker_tracks(
     video_path: Path,
     fps: float,
     total_frames: int,
-) -> list[float]:
-    """Return normalized [0..1] X-center per frame following the active speaker."""
+) -> list[tuple[float, float, float, float]]:
+    """
+    Return per-frame (cx, cy, bound_lo, bound_hi) following the active speaker cleanly:
+    - Isolates silent co-hosts via (bound_lo, bound_hi) when 2 speakers share a wide shot.
+    - Applies strict 0.85s hysteresis so minor reactions don't steal focus.
+    - Snaps instantly across hard camera cuts, or uses smooth 0.42s S-curve pan within same wide shot.
+    """
     cap = cv2.VideoCapture(str(video_path))
-    centers: list[float] = [0.5] * max(total_frames, 1)
+    n_frames = max(total_frames, 1)
+    tracks: list[tuple[float, float, float, float]] = [(0.5, 0.44, 0.0, 1.0)] * n_frames
 
     mp_face_mesh = mp.solutions.face_mesh
-    smooth_x = 0.5
+    cur_state = (0.5, 0.44, 0.0, 1.0)
     active_slot_x: Optional[float] = None
+    active_bucket: Optional[int] = None
     last_switch_frame = -9999
-    cooldown_frames = int(SPEAKER_SWITCH_COOLDOWN_SEC * fps)
+    cooldown_frames = max(1, int(round(SPEAKER_SWITCH_COOLDOWN_SEC * fps)))
+    glide_frames = max(6, int(round(GLIDE_DURATION_SEC * fps)))
 
-    # Track short history of mouth activity for left/center/right buckets
+    glide_start_f = -1
+    glide_end_f = -1
+    glide_from = cur_state
+    glide_to = cur_state
+
     bucket_activity: dict[int, deque[float]] = {
-        0: deque(maxlen=5),
-        1: deque(maxlen=5),
-        2: deque(maxlen=5),
+        0: deque(maxlen=6),
+        1: deque(maxlen=6),
+        2: deque(maxlen=6),
     }
+    bucket_scores: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0}
     prev_small_gray: Optional[np.ndarray] = None
 
     with mp_face_mesh.FaceMesh(
@@ -88,49 +102,108 @@ def _analyze_active_speaker_centers(
                         is_scene_cut = True
                         for dq in bucket_activity.values():
                             dq.clear()
+                        bucket_scores = {0: 0.0, 1: 0.0, 2: 0.0}
                 prev_small_gray = small_gray
 
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 res = face_mesh.process(rgb)
                 if res.multi_face_landmarks:
-                    best_x = smooth_x
+                    best_x, best_y = cur_state[0], cur_state[1]
+                    best_bucket = 1
                     best_score = -1.0
+                    faces_info: list[tuple[float, float, float, float]] = []
 
                     for face_lm in res.multi_face_landmarks:
                         lm = face_lm.landmark
-                        cx = _clamp(_face_center_x(lm), 0.05, 0.95)
+                        fcx, fcy = _face_center_xy(lm)
+                        cx = _clamp(fcx, 0.05, 0.95)
+                        cy = _clamp(fcy, 0.14, 0.80)
+                        fmin_x = _clamp(min(lm[i].x for i in (33, 234, 152)), 0.0, 1.0)
+                        fmax_x = _clamp(max(lm[i].x for i in (263, 454, 152)), 0.0, 1.0)
+                        faces_info.append((cx, cy, fmin_x, fmax_x))
+
                         lip = _lip_open_ratio(lm)
-                        bucket = 0 if cx < 0.35 else (2 if cx > 0.65 else 1)
+                        bucket = 0 if cx < 0.38 else (2 if cx > 0.62 else 1)
                         bucket_activity[bucket].append(lip)
                         hist = list(bucket_activity[bucket])
-                        # Frame-to-frame lip delta + variance separates talking from static smiling
                         deltas = [abs(hist[i] - hist[i - 1]) for i in range(1, len(hist))]
                         motion = float(np.mean(deltas)) if deltas else 0.0
-                        activity = motion * 4.0 + (float(np.std(hist)) * 2.5 if hist else 0.0) + lip * 0.5
+                        activity = motion * 4.5 + (float(np.std(hist)) * 2.5 if hist else 0.0) + lip * 0.45
+                        bucket_scores[bucket] = activity
                         if activity > best_score:
                             best_score = activity
-                            best_x = cx
+                            best_x, best_y = cx, cy
+                            best_bucket = bucket
+
+                    # Isolate active speaker away from silent co-host whenever 2+ faces share wide frame
+                    faces_info.sort(key=lambda f: f[0])
+                    t_lo, t_hi = 0.0, 1.0
+                    if len(faces_info) >= 2 and (faces_info[-1][0] - faces_info[0][0]) >= 0.22:
+                        left_f, right_f = faces_info[0], faces_info[-1]
+                        sep_mid = _clamp((left_f[3] + right_f[2]) * 0.5, 0.40, 0.60)
+                        if best_x <= sep_mid:
+                            t_lo = 0.0
+                            t_hi = _clamp(min(right_f[2] - 0.05, max(sep_mid, left_f[3] + 0.14)), 0.44, 0.58)
+                        else:
+                            t_lo = _clamp(max(left_f[3] + 0.05, min(sep_mid, right_f[2] - 0.14)), 0.42, 0.56)
+                            t_hi = 1.0
 
                     if active_slot_x is None or is_scene_cut:
                         active_slot_x = best_x
-                        smooth_x = best_x
+                        active_bucket = best_bucket
+                        cur_state = (best_x, best_y, t_lo, t_hi)
+                        glide_end_f = -1
                         last_switch_frame = frame_idx
                     elif abs(best_x - active_slot_x) > SNAP_DISTANCE_THRESHOLD:
-                        if (frame_idx - last_switch_frame) >= cooldown_frames:
+                        cur_b_score = bucket_scores.get(active_bucket if active_bucket is not None else 1, 0.0)
+                        strong_takeover = best_score > (cur_b_score * 1.25 + 0.015)
+                        if (frame_idx - last_switch_frame) >= cooldown_frames and strong_takeover:
                             active_slot_x = best_x
-                            # Snap immediately across cuts/split-seams instead of panning slowly
-                            smooth_x = best_x
+                            active_bucket = best_bucket
+                            glide_from = cur_state
+                            glide_to = (best_x, best_y, t_lo, t_hi)
+                            glide_start_f = frame_idx
+                            glide_end_f = frame_idx + glide_frames
                             last_switch_frame = frame_idx
                     else:
                         active_slot_x = best_x
-                        smooth_x = EMA_ALPHA * best_x + (1.0 - EMA_ALPHA) * smooth_x
+                        active_bucket = best_bucket
+                        target = (best_x, best_y, t_lo, t_hi)
+                        if frame_idx >= glide_end_f:
+                            cur_state = (
+                                EMA_ALPHA * target[0] + (1.0 - EMA_ALPHA) * cur_state[0],
+                                EMA_ALPHA * target[1] + (1.0 - EMA_ALPHA) * cur_state[1],
+                                EMA_ALPHA * target[2] + (1.0 - EMA_ALPHA) * cur_state[2],
+                                EMA_ALPHA * target[3] + (1.0 - EMA_ALPHA) * cur_state[3],
+                            )
+                        else:
+                            glide_to = target
 
-            if frame_idx < len(centers):
-                centers[frame_idx] = smooth_x
+            if frame_idx <= glide_end_f and glide_end_f > glide_start_f:
+                t = _clamp((frame_idx - glide_start_f) / float(glide_end_f - glide_start_f), 0.0, 1.0)
+                u = t * t * (3.0 - 2.0 * t)  # Smoothstep S-curve
+                cur_state = (
+                    glide_from[0] + (glide_to[0] - glide_from[0]) * u,
+                    glide_from[1] + (glide_to[1] - glide_from[1]) * u,
+                    glide_from[2] + (glide_to[2] - glide_from[2]) * u,
+                    glide_from[3] + (glide_to[3] - glide_from[3]) * u,
+                )
+
+            if frame_idx < n_frames:
+                tracks[frame_idx] = cur_state
             frame_idx += 1
 
     cap.release()
-    return centers
+    return tracks
+
+
+def _analyze_active_speaker_centers(
+    video_path: Path,
+    fps: float,
+    total_frames: int,
+) -> list[float]:
+    """Return normalized [0..1] X-center per frame following the active speaker."""
+    return [tr[0] for tr in _analyze_active_speaker_tracks(video_path, fps, total_frames)]
 
 
 def _analyze_split_timeline(
@@ -357,11 +430,11 @@ def render_tracked_crop(
     fps, total_frames = _probe_video_meta(input_clip)
 
     split_timeline: list[dict] = []
-    single_centers: list[float] = []
+    single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
         split_timeline = _analyze_split_timeline(input_clip, total_frames)
     elif mode == "single":
-        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+        single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
         if mode == "fixed_split":
@@ -388,9 +461,13 @@ def render_tracked_crop(
                     x_bounds=(0.505, 1.0),
                 )
                 return np.vstack([top, bottom])
-            return _crop_box_around(frame, st["cx"], st["cy"], target_w, target_h)
-        cx = single_centers[idx] if idx < len(single_centers) else (single_centers[-1] if single_centers else 0.5)
-        return _crop_box_around(frame, cx, 0.45, target_w, target_h)
+            return _crop_box_around(frame, st["cx"], st["cy"], target_w, target_h, anchor_y=0.38)
+        cx, cy, blo, bhi = (
+            single_tracks[idx]
+            if idx < len(single_tracks)
+            else (single_tracks[-1] if single_tracks else (0.5, 0.44, 0.0, 1.0))
+        )
+        return _crop_box_around(frame, cx, cy, target_w, target_h, x_bounds=(blo, bhi), anchor_y=0.38)
 
     return _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
 
@@ -480,11 +557,11 @@ def render_card_layout(
     fps, total_frames = _probe_video_meta(input_clip)
 
     split_timeline: list[dict] = []
-    single_centers: list[float] = []
+    single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
         split_timeline = _analyze_split_timeline(input_clip, total_frames)
     elif mode == "single":
-        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+        single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
     is_landscape = target_w > target_h
     if is_landscape:
@@ -558,13 +635,13 @@ def render_card_layout(
             _paste_card(out, card, single_slots[0])
             return out
 
-        cx = (
-            single_centers[idx]
-            if (mode == "single" and idx < len(single_centers))
-            else (single_centers[-1] if (mode == "single" and single_centers) else 0.5)
+        cx, cy, blo, bhi = (
+            single_tracks[idx]
+            if (mode == "single" and idx < len(single_tracks))
+            else (single_tracks[-1] if (mode == "single" and single_tracks) else (0.5, 0.44, 0.0, 1.0))
         )
         out = single_bg.copy()
-        card = _crop_box_around(frame, cx, 0.45, sg_w, sg_h, anchor_y=0.38)
+        card = _crop_box_around(frame, cx, cy, sg_w, sg_h, x_bounds=(blo, bhi), anchor_y=0.38)
         _paste_card(out, card, single_slots[0])
         return out
 
@@ -661,11 +738,11 @@ def render_glass_layout(
     fps, total_frames = _probe_video_meta(input_clip)
 
     split_timeline: list[dict] = []
-    single_centers: list[float] = []
+    single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
         split_timeline = _analyze_split_timeline(input_clip, total_frames)
     elif mode == "single":
-        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+        single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
     is_split_frames = [
         True
@@ -762,7 +839,7 @@ def render_glass_layout(
         inner = np.full((frame_h, frame_w, 3), (26, 22, 32), dtype=np.uint8)
         use_split = False
         lx, ly, rx, ry = 0.25, 0.45, 0.75, 0.45
-        scx, scy = 0.5, 0.45
+        scx, scy, slo, shi = 0.5, 0.44, 0.0, 1.0
 
         if mode == "fixed_split":
             use_split = True
@@ -773,8 +850,8 @@ def render_glass_layout(
                 lx, ly, rx, ry = st["lx"], st["ly"], st["rx"], st["ry"]
             else:
                 scx, scy = st["cx"], st["cy"]
-        elif mode == "single" and single_centers:
-            scx = single_centers[idx] if idx < len(single_centers) else single_centers[-1]
+        elif mode == "single" and single_tracks:
+            scx, scy, slo, shi = single_tracks[idx] if idx < len(single_tracks) else single_tracks[-1]
 
         if use_split:
             x_b_l = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
@@ -790,7 +867,7 @@ def render_glass_layout(
                 inner[pad_in : pad_in + top_slot_h, pad_in : pad_in + slot_w] = top_c
                 inner[pad_in + top_slot_h + gap_in : pad_in + top_slot_h + gap_in + bot_slot_h, pad_in : pad_in + slot_w] = bot_c
         else:
-            single_c = _crop_box_around(frame, scx, scy, single_slot_w, single_slot_h, anchor_y=0.30)
+            single_c = _crop_box_around(frame, scx, scy, single_slot_w, single_slot_h, x_bounds=(slo, shi), anchor_y=0.35)
             inner[pad_in : pad_in + single_slot_h, pad_in : pad_in + single_slot_w] = single_c
 
         roi = canvas[frame_y : frame_y + frame_h, frame_x : frame_x + frame_w]
@@ -980,11 +1057,11 @@ def render_collage_layout(
     fps, total_frames = _probe_video_meta(input_clip)
 
     split_timeline: list[dict] = []
-    single_centers: list[float] = []
+    single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
         split_timeline = _analyze_split_timeline(input_clip, total_frames)
     elif mode == "single":
-        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+        single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
     is_split_frames = [
         True
@@ -1145,7 +1222,7 @@ def render_collage_layout(
         v = (idx // wiggle_step) % wiggle_variants
         use_split = False
         lx, ly, rx, ry = 0.25, 0.44, 0.75, 0.44
-        scx, scy = 0.5, 0.44
+        scx, scy, slo, shi = 0.5, 0.44, 0.0, 1.0
 
         if mode == "fixed_split":
             use_split = True
@@ -1156,8 +1233,8 @@ def render_collage_layout(
                 lx, ly, rx, ry = st["lx"], st["ly"], st["rx"], st["ry"]
             else:
                 scx, scy = st["cx"], st["cy"]
-        elif mode == "single" and single_centers:
-            scx = single_centers[idx] if idx < len(single_centers) else single_centers[-1]
+        elif mode == "single" and single_tracks:
+            scx, scy, slo, shi = single_tracks[idx] if idx < len(single_tracks) else single_tracks[-1]
 
         if use_split:
             canvas = split_bgs[v].copy()
@@ -1177,7 +1254,7 @@ def render_collage_layout(
             return canvas
 
         canvas = single_bgs[v].copy()
-        crop_s = _to_editorial_bw(_crop_box_around(frame, scx, scy, sg_w, sg_h, anchor_y=0.35))
+        crop_s = _to_editorial_bw(_crop_box_around(frame, scx, scy, sg_w, sg_h, x_bounds=(slo, shi), anchor_y=0.36))
         ms, rs = sg_masks[v]
         _paste_torn(canvas, crop_s, sg_x, sg_y, ms, rs)
         _alpha_composite_rgba(canvas, single_fg_overlays[v], 0, 0)
@@ -1194,15 +1271,15 @@ def render_collage_layout(
 def _prepare_tracking_context(
     input_clip: Path,
     mode: str,
-) -> tuple[float, int, list[dict], list[float], list[bool]]:
+) -> tuple[float, int, list[dict], list[tuple[float, float, float, float]], list[bool]]:
     """Shared face-tracking timeline setup reused across all custom visual layouts."""
     fps, total_frames = _probe_video_meta(input_clip)
     split_timeline: list[dict] = []
-    single_centers: list[float] = []
+    single_tracks: list[tuple[float, float, float, float]] = []
     if mode == "split":
         split_timeline = _analyze_split_timeline(input_clip, total_frames)
     elif mode == "single":
-        single_centers = _analyze_active_speaker_centers(input_clip, fps, total_frames)
+        single_tracks = _analyze_active_speaker_tracks(input_clip, fps, total_frames)
 
     is_split_frames = [
         True
@@ -1210,19 +1287,19 @@ def _prepare_tracking_context(
         else (mode == "split" and bool(split_timeline) and st["mode"] == "split")
         for st in (split_timeline if split_timeline else [{"mode": "single"}] * max(total_frames, 1))
     ]
-    return fps, total_frames, split_timeline, single_centers, is_split_frames
+    return fps, total_frames, split_timeline, single_tracks, is_split_frames
 
 
 def _resolve_frame_coords(
     mode: str,
     idx: int,
     split_timeline: list[dict],
-    single_centers: list[float],
-) -> tuple[bool, float, float, float, float, float, float]:
-    """Return (use_split, lx, ly, rx, ry, scx, scy) for frame idx."""
+    single_tracks: list[tuple[float, float, float, float]],
+) -> tuple[bool, float, float, float, float, float, float, float, float]:
+    """Return (use_split, lx, ly, rx, ry, scx, scy, slo, shi) for frame idx."""
     use_split = False
     lx, ly, rx, ry = 0.25, 0.45, 0.75, 0.45
-    scx, scy = 0.5, 0.44
+    scx, scy, slo, shi = 0.5, 0.44, 0.0, 1.0
     if mode == "fixed_split":
         use_split = True
     elif mode == "split" and split_timeline:
@@ -1232,9 +1309,9 @@ def _resolve_frame_coords(
             lx, ly, rx, ry = st["lx"], st["ly"], st["rx"], st["ry"]
         else:
             scx, scy = st["cx"], st["cy"]
-    elif mode == "single" and single_centers:
-        scx = single_centers[idx] if idx < len(single_centers) else single_centers[-1]
-    return use_split, lx, ly, rx, ry, scx, scy
+    elif mode == "single" and single_tracks:
+        scx, scy, slo, shi = single_tracks[idx] if idx < len(single_tracks) else single_tracks[-1]
+    return use_split, lx, ly, rx, ry, scx, scy, slo, shi
 
 
 def _apply_cinema_lut(bgr: np.ndarray, grade: str = "moody") -> np.ndarray:
@@ -1464,7 +1541,7 @@ def render_retro_os_layout(
         cv2.circle(canvas, (bar_x0 + fw, bar_by + 4), 8, (30, 30, 36), 2, cv2.LINE_AA)
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
-        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        use_split, lx, ly, rx, ry, scx, scy, slo, shi = _resolve_frame_coords(mode, idx, split_tl, single_c)
         if use_split:
             canvas = split_bg.copy()
             xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
@@ -1476,7 +1553,7 @@ def render_retro_os_layout(
         else:
             canvas = single_bg.copy()
             vx, vy, vw, vh = single_win[0]
-            canvas[vy : vy + vh, vx : vx + vw] = _crop_box_around(frame, scx, scy, vw, vh, anchor_y=0.35)
+            canvas[vy : vy + vh, vx : vx + vw] = _crop_box_around(frame, scx, scy, vw, vh, x_bounds=(slo, shi), anchor_y=0.36)
         _draw_retro_bar(canvas, idx)
         return canvas
 
@@ -1530,7 +1607,7 @@ def render_debate_glow_layout(
     sg_w, sg_h = sg_defs[0][2], sg_defs[0][3]
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
-        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        use_split, lx, ly, rx, ry, scx, scy, slo, shi = _resolve_frame_coords(mode, idx, split_tl, single_c)
         if use_split:
             out = split_bg.copy()
             xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
@@ -1539,7 +1616,7 @@ def render_debate_glow_layout(
             _paste_card(out, _crop_box_around(frame, rx, ry, sp_w, sp_h, max_width_frac=0.50, x_bounds=xbr), split_slots[1])
             return out
         out = single_bg.copy()
-        _paste_card(out, _crop_box_around(frame, scx, scy, sg_w, sg_h, anchor_y=0.35), single_slots[0])
+        _paste_card(out, _crop_box_around(frame, scx, scy, sg_w, sg_h, x_bounds=(slo, shi), anchor_y=0.36), single_slots[0])
         return out
 
     _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
@@ -1597,7 +1674,7 @@ def render_tilted_bento_layout(
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
         canvas = deep_bg.copy()
-        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        use_split, lx, ly, rx, ry, scx, scy, slo, shi = _resolve_frame_coords(mode, idx, split_tl, single_c)
         if use_split:
             xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
             xbr = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
@@ -1606,7 +1683,7 @@ def render_tilted_bento_layout(
             _blend_warped(canvas, c1, sp_slots[0])
             _blend_warped(canvas, c2, sp_slots[1])
             return canvas
-        cs = _crop_box_around(frame, scx, scy, sg_slots[0][0], sg_slots[0][1], anchor_y=0.36)
+        cs = _crop_box_around(frame, scx, scy, sg_slots[0][0], sg_slots[0][1], x_bounds=(slo, shi), anchor_y=0.36)
         _blend_warped(canvas, cs, sg_slots[0])
         return canvas
 
@@ -1707,7 +1784,7 @@ def render_neon_seam_layout(
     half_w = target_w // 2
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
-        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        use_split, lx, ly, rx, ry, scx, scy, slo, shi = _resolve_frame_coords(mode, idx, split_tl, single_c)
         if use_split:
             xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
             xbr = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
@@ -1720,7 +1797,7 @@ def render_neon_seam_layout(
                 canvas[half_h:, :] = _crop_box_around(frame, rx, ry, target_w, target_h - half_h, max_width_frac=0.50, x_bounds=xbr)
             _draw_pill(canvas, py_split, True)
             return canvas
-        canvas = _crop_box_around(frame, scx, scy, target_w, target_h, anchor_y=0.38)
+        canvas = _crop_box_around(frame, scx, scy, target_w, target_h, x_bounds=(slo, shi), anchor_y=0.38)
         _draw_pill(canvas, py_single, False)
         return canvas
 
@@ -1777,16 +1854,16 @@ def render_editorial_frame_layout(
         cap_y = fy + fh // 2
     else:  # hook_bar
         fw = target_w
-        fh = int(round(target_h * 0.74)) if not is_landscape else target_h
+        fh = int(round(target_h * 0.78)) if not is_landscape else target_h
         fx, fy = 0, (target_h - fh) // 2
         mask = np.full((fh, fw), 255, dtype=np.uint8)
-        # Feathered top & bottom edge alpha fade
-        feather_px = max(24, int(round(fh * 0.12)))
+        # Feathered top & bottom edge alpha fade (subtle so chin/forehead stay crisp)
+        feather_px = max(24, int(round(fh * 0.055)))
         if not is_landscape:
             ramp = np.linspace(0.0, 255.0, feather_px, dtype=np.float32)[:, None]
             mask[:feather_px, :] = ramp.astype(np.uint8)
             mask[-feather_px:, :] = ramp[::-1].astype(np.uint8)
-        cap_y = int(round(target_h * 0.66))
+        cap_y = int(round(target_h * 0.68))
 
     a_u16 = mask[:, :, None].astype(np.uint16)
     depth_rgba = _render_depth_title_layer(fw, fh, hero_word, int(round(fh * 0.25)), assets_dir=assets_dir) if depth_frames > 0 else None
@@ -1795,23 +1872,23 @@ def render_editorial_frame_layout(
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
         canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
-        use_split, lx, ly, rx, ry, scx, scy = _resolve_frame_coords(mode, idx, split_tl, single_c)
+        use_split, lx, ly, rx, ry, scx, scy, slo, shi = _resolve_frame_coords(mode, idx, split_tl, single_c)
         if use_split and not is_landscape and style in ("matte_square", "hook_bar"):
             hh = fh // 2
             xbl = (0.0, 0.50) if mode == "fixed_split" else (0.0, 0.495)
             xbr = (0.50, 1.0) if mode == "fixed_split" else (0.505, 1.0)
             inner = np.zeros((fh, fw, 3), dtype=np.uint8)
-            inner[:hh, :] = _crop_box_around(frame, lx, ly, fw, hh, max_width_frac=0.50, x_bounds=xbl)
-            inner[hh:, :] = _crop_box_around(frame, rx, ry, fw, fh - hh, max_width_frac=0.50, x_bounds=xbr)
+            inner[:hh, :] = _crop_box_around(frame, lx, ly, fw, hh, max_width_frac=0.50, x_bounds=xbl, anchor_y=0.38)
+            inner[hh:, :] = _crop_box_around(frame, rx, ry, fw, fh - hh, max_width_frac=0.50, x_bounds=xbr, anchor_y=0.38)
         elif style == "white_cutout":
             subj_w = left_card_w
-            subj = _crop_box_around(frame, scx, scy, subj_w, fh, anchor_y=0.36)
+            subj = _crop_box_around(frame, scx, scy, subj_w, fh, x_bounds=(slo, shi), anchor_y=0.36)
             fg_a, prev_alpha[0] = _extract_person_alpha_ema(seg_model, subj, prev_alpha[0])
             inner = white_card_bg.copy()
             fa = fg_a[:, :, None]
             inner[:, :subj_w] = np.clip(subj.astype(np.float32) * fa + 255.0 * (1.0 - fa), 0, 255).astype(np.uint8)
         else:
-            inner = _crop_box_around(frame, scx, scy, fw, fh, anchor_y=0.40)
+            inner = _crop_box_around(frame, scx, scy, fw, fh, x_bounds=(slo, shi), anchor_y=0.38)
 
         if style in ("matte_square", "cinema_shutter", "hook_bar"):
             inner = _apply_cinema_lut(inner, "moody")
@@ -1854,13 +1931,75 @@ def render_editorial_frame_layout(
         if seg_model is not None:
             seg_model.close()
 
-    top_hdr_y = int(round(target_h * 0.115)) if style == "hook_bar" else max(48, fy // 2)
+    top_hdr_y = int(round(target_h * 0.085)) if style == "hook_bar" else max(48, fy // 2)
     cap_x = (fx + int(round(fw * 0.78))) if style == "white_cutout" else (target_w // 2)
+    y_split_val = (fy + fh // 2) if (not is_landscape and style in ("matte_square", "hook_bar")) else cap_y
     return output_clip, is_split_frames, fps, {
-        "y_split": cap_y,
+        "y_split": y_split_val,
         "y_single": cap_y,
         "cap_x": cap_x,
         "callout_top_y": max(90, fy - 120) if style == "cinema_shutter" else int(round(target_h * 0.19)),
         "top_hdr_pos": (target_w // 2, top_hdr_y),
         "footer_pos": (target_w // 2, min(target_h - 45, fy + fh + max(32, (target_h - fy - fh) // 3))),
     }
+
+
+def apply_universal_frame_effects(
+    input_clip: Path,
+    output_clip: Path,
+    target_w: int,
+    target_h: int,
+    reveal: str = "none",
+    corner_radius: int = 0,
+    color_grade: str = "natural",
+) -> Path:
+    """
+    Universal post-reframe filter applicable to ANY aspect ratio and layout style:
+    - color_grade: 'natural', 'moody', or 'vintage'
+    - corner_radius: 0..80 px rounded mask over pure black matte (scaled proportionally to target_w)
+    - reveal: 'none', 'shutter' (0.55s center-open), or 'slide' (0.45s cubic upward slide-in)
+    ('fade' is handled directly by FFmpeg fade=t=in with zero Python pass.)
+    """
+    need_python_pass = (
+        (color_grade in ("moody", "vintage"))
+        or (corner_radius > 0)
+        or (reveal in ("shutter", "slide"))
+    )
+    if not need_python_pass:
+        return input_clip
+
+    fps, _ = _probe_video_meta(input_clip)
+    sf = min(target_w, target_h) / 1080.0
+    rad = max(0, int(round(corner_radius * sf))) if corner_radius > 0 else 0
+    rad = min(rad, min(target_w, target_h) // 4)
+    corner_a = _make_rounded_mask(target_w, target_h, rad)[:, :, None].astype(np.uint16) if rad >= 4 else None
+
+    shutter_frames = max(1, int(round(fps * 0.55)))
+    slide_frames = max(1, int(round(fps * 0.45)))
+
+    def _build(frame: np.ndarray, idx: int) -> np.ndarray:
+        out = frame
+        if color_grade in ("moody", "vintage"):
+            out = _apply_cinema_lut(out, color_grade)
+        if corner_a is not None:
+            out = ((out.astype(np.uint16) * corner_a) // 255).astype(np.uint8)
+        if reveal == "shutter" and idx < shutter_frames:
+            prog = (idx + 1) / float(shutter_frames)
+            u = 1.0 - (1.0 - prog) ** 2
+            open_h = int(round(target_h * 0.5 * u))
+            mid_y = target_h // 2
+            if out is frame:
+                out = frame.copy()
+            out[: max(0, mid_y - open_h), :] = 0
+            out[min(target_h, mid_y + open_h) :, :] = 0
+        elif reveal == "slide" and idx < slide_frames:
+            prog = (idx + 1) / float(slide_frames)
+            u = 1.0 - (1.0 - prog) ** 3
+            shift_y = int(round(target_h * 0.35 * (1.0 - u)))
+            if shift_y > 0:
+                slid = np.zeros_like(out)
+                slid[shift_y:target_h, :] = out[: target_h - shift_y, :]
+                out = slid
+        return out
+
+    return _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)

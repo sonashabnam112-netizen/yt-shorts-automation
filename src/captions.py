@@ -77,12 +77,24 @@ def _iter_word_events(
     hold_cap: float,
     max_end_sec: Optional[float] = None,
 ):
-    """Yield (group_idx, group, active_idx, w_start, w_end) with smooth pause holding and optional cutoff."""
+    """Yield (group_idx, group, active_idx, w_start, w_end) with duplicate guard, pause holding, and cutoff."""
+    cleaned_words: list[WordTimestamp] = []
+    for w in words:
+        if (
+            cleaned_words
+            and w.word.strip().lower() == cleaned_words[-1].word.strip().lower()
+            and abs(w.start - cleaned_words[-1].start) <= 0.12
+        ):
+            prev = cleaned_words[-1]
+            cleaned_words[-1] = WordTimestamp(word=prev.word, start=prev.start, end=max(prev.end, w.end))
+            continue
+        cleaned_words.append(w)
+
     prev_end = 0.0
     g_num = 0
-    for i in range(0, len(words), grp_size):
-        group = words[i : i + grp_size]
-        next_group_start = words[i + grp_size].start if (i + grp_size) < len(words) else None
+    for i in range(0, len(cleaned_words), grp_size):
+        group = cleaned_words[i : i + grp_size]
+        next_group_start = cleaned_words[i + grp_size].start if (i + grp_size) < len(cleaned_words) else None
         for active_idx, active_w in enumerate(group):
             w_start = max(prev_end, active_w.start)
             if active_idx + 1 < len(group):
@@ -189,12 +201,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     if top_hook_duration > 0.0 and top_hook_hdr.strip():
         thx, thy = top_hook_pos
-        hdr_words = top_hook_hdr.strip().upper().split()[:6]
+        dangling = {"AT", "TO", "IN", "ON", "OF", "FOR", "WITH", "BY", "FROM", "AND", "OR", "THE", "A", "AN", "AS"}
+        hdr_words = top_hook_hdr.strip().upper().split()[:7]
+        while len(hdr_words) > 4 and hdr_words[-1].rstrip(".,!?:;") in dangling:
+            hdr_words.pop()
         mid_hi = len(hdr_words) // 2 if len(hdr_words) >= 3 else max(0, len(hdr_words) - 1)
-        rendered_hdr = " ".join(
+        rendered_parts = [
             f"{{\\c{top_hook_accent_ass}}}{_esc_ass(w)}{{\\c&H00FFFFFF&}}" if i == mid_hi else _esc_ass(w)
             for i, w in enumerate(hdr_words)
-        )
+        ]
+        if len(" ".join(hdr_words)) > 26 and len(rendered_parts) >= 4:
+            br = len(rendered_parts) // 2
+            rendered_hdr = f"{' '.join(rendered_parts[:br])}\\N{' '.join(rendered_parts[br:])}"
+        else:
+            rendered_hdr = " ".join(rendered_parts)
         events.append(
             f"Dialogue: 3,{_ass_time(0.0)},{_ass_time(top_hook_duration)},TopHookBar,,0,0,0,,{{\\an5\\pos({thx},{thy})}}{rendered_hdr}"
         )
