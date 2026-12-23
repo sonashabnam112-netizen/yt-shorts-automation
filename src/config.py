@@ -6,9 +6,44 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 from dotenv import load_dotenv
 
 load_dotenv()
+
+BUILTIN_FONT_FILES: dict[str, tuple[str, str]] = {
+    "montserrat": ("Montserrat.ttf", "Montserrat"),
+    "bebas": ("BebasNeue.ttf", "Bebas Neue"),
+    "playfair": ("PlayfairDisplay-BoldItalic.ttf", "Playfair Display"),
+    "dancing": ("DancingScript.ttf", "Dancing Script"),
+    "courier": ("CourierPrime-Bold.ttf", "Courier Prime"),
+    "jetbrains": ("JetBrainsMono.ttf", "JetBrains Mono"),
+    "noto": ("NotoSans-Bold.ttf", "Noto Sans"),
+}
+
+
+def hex_to_ass_bgr(hex_str: str) -> str:
+    """Convert '#RRGGBB' hex to ASS '&H00BBGGRR&' color string, or '' if invalid."""
+    s = (hex_str or "").strip().lstrip("#")
+    if len(s) != 6:
+        return ""
+    try:
+        int(s, 16)
+    except ValueError:
+        return ""
+    r, g, b = s[0:2], s[2:4], s[4:6]
+    return f"&H00{b.upper()}{g.upper()}{r.upper()}&"
+
+
+def hex_to_rgb(hex_str: str) -> Optional[tuple[int, int, int]]:
+    """Convert '#RRGGBB' hex to (R, G, B) tuple, or None if invalid."""
+    s = (hex_str or "").strip().lstrip("#")
+    if len(s) != 6:
+        return None
+    try:
+        return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -314,6 +349,18 @@ class Settings:
     hook_mode: str = "auto"
     custom_hook_text: str = ""
     enable_loudnorm: bool = True
+    vfx_effect: str = "none"
+    frame_border: str = "none"
+    font_choice: str = "auto"
+    font_gdrive_id: str = ""
+    font_bold: str = "auto"
+    font_italic: str = "auto"
+    font_color: str = ""
+    font_hl_color: str = ""
+    font_outline: int = -1
+    font_outline_color: str = ""
+    font_shadow: int = -1
+    font_spacing: float = 0.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -340,12 +387,18 @@ class Settings:
         max_s = max(min_s + 5, min(max_s, 180))
         max_c = int(sc.get("max_c") if sc.get("max_c") is not None else (os.getenv("MAX_CLIPS", "0") or 0))
         reveal = str(sc.get("reveal", "none")).strip().lower()
-        if reveal not in ("none", "shutter", "fade", "slide"):
+        if reveal not in ("none", "shutter", "fade", "slide", "zoom_in", "blur_in", "iris"):
             reveal = "none"
         corners = max(0, min(80, int(sc.get("corners", 0) or 0)))
         grade = str(sc.get("grade", "natural")).strip().lower()
-        if grade not in ("natural", "moody", "vintage"):
+        if grade not in ("natural", "moody", "vintage", "noir", "warm", "cool", "vivid"):
             grade = "natural"
+        vfx = str(sc.get("vfx", "none")).strip().lower()
+        if vfx not in ("none", "vignette", "grain", "cinema_fx", "ken_burns", "beat_flash", "scanlines"):
+            vfx = "none"
+        border = str(sc.get("border", "none")).strip().lower()
+        if border not in ("none", "white", "gold", "neon"):
+            border = "none"
         cap_pos = str(sc.get("cap_pos", "auto")).strip().lower()
         if cap_pos not in ("auto", "top", "mid", "low"):
             cap_pos = "auto"
@@ -358,6 +411,25 @@ class Settings:
         hook_mode = str(sc.get("hook", "auto")).strip().lower()
         if hook_mode not in ("auto", "on", "off", "custom"):
             hook_mode = "auto"
+        font_choice = Path(str(sc.get("font", "auto")).strip()).name or "auto"
+        font_gdrive_id = str(sc.get("font_id", "")).strip()[:120]
+        font_bold = str(sc.get("fbold", "auto")).strip().lower()
+        if font_bold not in ("auto", "on", "off"):
+            font_bold = "auto"
+        font_italic = str(sc.get("fital", "auto")).strip().lower()
+        if font_italic not in ("auto", "on", "off"):
+            font_italic = "auto"
+        font_color = str(sc.get("fcol", "")).strip()[:12]
+        font_hl_color = str(sc.get("fhl", "")).strip()[:12]
+        raw_out = sc.get("fout", -1)
+        font_outline = max(-1, min(10, int(raw_out))) if raw_out not in (None, "") else -1
+        font_outline_color = str(sc.get("fout_col", "")).strip()[:12]
+        raw_shad = sc.get("fshad", -1)
+        font_shadow = max(-1, min(8, int(raw_shad))) if raw_shad not in (None, "") else -1
+        try:
+            font_spacing = max(-3.0, min(12.0, float(sc.get("fsp", 0.0) or 0.0)))
+        except Exception:
+            font_spacing = 0.0
 
         return cls(
             gdrive_client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
@@ -391,6 +463,18 @@ class Settings:
             hook_mode=hook_mode,
             custom_hook_text=str(sc.get("hook_txt", "")).strip()[:60],
             enable_loudnorm=bool(sc.get("norm", True)),
+            vfx_effect=vfx,
+            frame_border=border,
+            font_choice=font_choice,
+            font_gdrive_id=font_gdrive_id,
+            font_bold=font_bold,
+            font_italic=font_italic,
+            font_color=font_color,
+            font_hl_color=font_hl_color,
+            font_outline=font_outline,
+            font_outline_color=font_outline_color,
+            font_shadow=font_shadow,
+            font_spacing=font_spacing,
         )
 
     def get_preset(self) -> EditingPreset:

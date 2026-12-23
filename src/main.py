@@ -50,6 +50,12 @@ def run_pipeline() -> None:
     drive = GDriveClient(settings)
 
     try:
+        if settings.font_gdrive_id and settings.font_choice not in ("auto", ""):
+            font_dest = settings.assets_dir / "fonts" / Path(settings.font_choice).name
+            if not font_dest.exists():
+                print(f"[main] Downloading custom phone font {font_dest.name} from Drive ({settings.font_gdrive_id})...")
+                drive.download_file(settings.font_gdrive_id, font_dest)
+
         if not file_name:
             meta = drive.get_file_metadata(file_id)
             file_name = meta["name"]

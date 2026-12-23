@@ -12,9 +12,12 @@ from src.captions import generate_ass_subtitles
 from src.pillow_captions import PILLOW_STYLES, render_pillow_caption_overlay
 from src.config import (
     ASPECT_RATIOS,
+    BUILTIN_FONT_FILES,
     EDITING_PRESETS,
     EditingPreset,
     Settings,
+    hex_to_ass_bgr,
+    hex_to_rgb,
     parse_caption_mode,
     resolve_aspect_and_style,
 )
@@ -40,6 +43,29 @@ from src.transcriber import (
 )
 
 TELEGRAM_MAX_BYTES = 48 * 1024 * 1024
+
+
+def _resolve_selected_font(settings: Settings) -> tuple[Optional[str], Optional[str]]:
+    """Return (ass_family_name, font_filename_in_assets) for built-in or uploaded custom fonts."""
+    choice = (settings.font_choice or "auto").strip()
+    if not choice or choice == "auto":
+        return None, None
+    key = choice.lower()
+    if key in BUILTIN_FONT_FILES:
+        fname, fam = BUILTIN_FONT_FILES[key]
+        return fam, fname
+    cand = settings.assets_dir / "fonts" / Path(choice).name
+    if cand.exists():
+        try:
+            from PIL import ImageFont
+
+            fam, _ = ImageFont.truetype(str(cand), 40).getname()
+            if fam:
+                return fam, cand.name
+        except Exception:
+            pass
+        return cand.stem, cand.name
+    return None, None
 
 
 def _run_ffmpeg(args: list[str], label: str) -> None:
@@ -371,9 +397,21 @@ def render_short_clip(
         preset = settings.get_preset()
 
     size_mul = {"sm": 0.82, "md": 1.0, "lg": 1.22}.get(settings.caption_size, 1.0)
+    ass_font_fam, custom_font_file = _resolve_selected_font(settings)
+    fcol_ass = hex_to_ass_bgr(settings.font_color)
+    fhl_ass = hex_to_ass_bgr(settings.font_hl_color)
+    fout_ass = hex_to_ass_bgr(settings.font_outline_color)
+    bold_ovr = True if settings.font_bold == "on" else (False if settings.font_bold == "off" else preset.bold_base)
     preset = replace(
         preset,
+        font_name=ass_font_fam or preset.font_name,
         font_size=max(24, int(round(preset.font_size * size_mul))),
+        primary_color_ass=fcol_ass or preset.primary_color_ass,
+        highlight_color_ass=fhl_ass or preset.highlight_color_ass,
+        outline_color_ass=fout_ass or preset.outline_color_ass,
+        outline_width=settings.font_outline if settings.font_outline >= 0 else preset.outline_width,
+        shadow_depth=settings.font_shadow if settings.font_shadow >= 0 else preset.shadow_depth,
+        bold_base=bold_ovr,
         watermark_text=settings.watermark_text or preset.watermark_text,
         enable_loudnorm=settings.enable_loudnorm,
     )
@@ -435,7 +473,7 @@ def render_short_clip(
     else:
         _apply_ffmpeg_aspect(raw_cut, reframed, aspect_ratio, visual_style, spec.width, spec.height)
 
-    # 2b. Universal post-reframe filters (reveal shutter/slide, rounded corners, color grade across ANY aspect ratio)
+    # 2b. Universal post-reframe filters (reveal, VFX, rounded corners, border, color grade across ANY aspect ratio)
     reframed = apply_universal_frame_effects(
         reframed,
         clip_work / "02b_fx.mp4",
@@ -444,6 +482,8 @@ def render_short_clip(
         reveal=settings.reveal_effect,
         corner_radius=settings.corner_radius,
         color_grade=settings.color_grade,
+        vfx=settings.vfx_effect,
+        border=settings.frame_border,
     )
 
     # 3. Captions + Kinetic Typography + UI Overlays + Final Export
@@ -530,6 +570,10 @@ def render_short_clip(
             footer_pos=layout_meta.get("footer_pos", (spec.width // 2, int(spec.height * 0.88))),
             outro_quote=outro_txt,
             outro_total_sec=clip.duration if outro_txt else 0.0,
+            font_override=ass_font_fam,
+            font_italic=settings.font_italic,
+            font_spacing=settings.font_spacing,
+            custom_colors=bool(fcol_ass or fhl_ass),
         )
 
         if caption_lang != "off" and caption_style in PILLOW_STYLES:
@@ -548,6 +592,12 @@ def render_short_clip(
                 max_end_sec=max_end,
                 assets_dir=settings.assets_dir,
                 size_scale=size_mul,
+                custom_font_file=custom_font_file,
+                font_bold=settings.font_bold,
+                text_rgb=hex_to_rgb(settings.font_color),
+                hl_rgb=hex_to_rgb(settings.font_hl_color),
+                outline_w=settings.font_outline,
+                outline_rgb=hex_to_rgb(settings.font_outline_color),
             )
             reframed = pillow_out
 

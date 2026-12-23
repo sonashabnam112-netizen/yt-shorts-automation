@@ -146,6 +146,10 @@ def generate_ass_subtitles(
     footer_pos: tuple[int, int] = (540, 1760),
     outro_quote: str = "",
     outro_total_sec: float = 0.0,
+    font_override: Optional[str] = None,
+    font_italic: str = "auto",
+    font_spacing: float = 0.0,
+    custom_colors: bool = False,
 ) -> Path:
     scale_factor = width / 1080.0
     v_scale = height / 1920.0
@@ -167,6 +171,15 @@ def generate_ass_subtitles(
     hook_font_size = max(32, int(round(52 * scale_factor)))
     hook_margin_v = max(70, int(round(160 * v_scale)))
     bold_flag = -1 if preset.bold_base else 0
+    italic_flag = -1 if font_italic == "on" else 0
+    cap_font_family = font_override or preset.font_name
+    clean_doc_size = max(36, int(round(cap_font_size * 1.06)))
+    is_dark_caption_ink = preset.primary_color_ass in ("&H00161414&", "&H001A1816&", "&H00271811&")
+    clean_doc_prim = preset.primary_color_ass if (is_dark_caption_ink or custom_colors) else "&H00FFFFFF&"
+    clean_doc_out_col = preset.outline_color_ass if custom_colors else ("&H00FFFFFF&" if is_dark_caption_ink else "&H55000000&")
+    clean_doc_bord = str(preset.outline_width) if preset.outline_width != 3 else ("0" if is_dark_caption_ink else "2.5")
+    clean_doc_shad = str(preset.shadow_depth) if preset.shadow_depth >= 0 else ("0" if is_dark_caption_ink else "2")
+    clean_doc_font = font_override or "Noto Sans"
     back_colour = "&H00000000&" if preset.outline_width == 0 and preset.shadow_depth == 0 else "&H80000000&"
 
     header = f"""[Script Info]
@@ -178,7 +191,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,{preset.font_name},{cap_font_size},{preset.primary_color_ass},&H000000FF,{preset.outline_color_ass},{back_colour},{bold_flag},0,0,0,100,100,0,0,1,{preset.outline_width},{preset.shadow_depth},{alignment},70,70,{cap_margin_v},1
+Style: Caption,{cap_font_family},{cap_font_size},{preset.primary_color_ass},&H000000FF,{preset.outline_color_ass},{back_colour},{bold_flag},{italic_flag},0,0,100,100,{font_spacing:.1f},0,1,{preset.outline_width},{preset.shadow_depth},{alignment},70,70,{cap_margin_v},1
 Style: Hook,{preset.font_name},{hook_font_size},&H00000000,&H000000FF,&H0000FFFF,&H0000FFFF,-1,0,0,0,100,100,0,0,3,18,0,8,70,70,{hook_margin_v},1
 Style: GlassUI,Noto Sans,29,&H00F8F8FA&,&H000000FF,&H00000000&,&H00000000&,-1,0,0,0,100,100,1.2,0,1,0,0,5,10,10,0,1
 Style: CollageHdr,DejaVu Sans,{collage_hdr_size},&H00161414&,&H000000FF,&H00E6F0F4&,&H00000000&,-1,0,0,0,86,100,2.0,0,1,0,0,5,30,30,0,1
@@ -187,7 +200,7 @@ Style: WhiteStripHdr,Montserrat,{max(28, int(round(40 * scale_factor)))},&H00141
 Style: FooterNote,Noto Sans,{max(20, int(round(26 * scale_factor)))},&H44FFFFFF&,&H000000FF,&H00000000&,&H00000000&,0,0,0,0,100,100,0.5,0,1,0,0,5,30,30,0,1
 Style: BurgundyBox,Montserrat,{max(30, int(round(cap_font_size * 0.92)))},&H00FFFFFF&,&H000000FF,&H0014145C&,&H0014145C&,-1,0,0,0,100,100,0,0,3,14,0,5,40,40,0,1
 Style: RedCallout,Montserrat,{callout_size},&H002A28E5&,&H000000FF,&H00101040&,&H00000000&,-1,0,0,0,94,100,-1.0,0,1,2,2,5,40,40,0,1
-Style: CleanDoc,Noto Sans,{clean_doc_size},{clean_doc_prim},&H000000FF,{clean_doc_out_col},&H00000000&,-1,0,0,0,100,100,-0.4,0,1,{clean_doc_bord},{clean_doc_shad},5,60,60,0,1
+Style: CleanDoc,{clean_doc_font},{clean_doc_size},{clean_doc_prim},&H000000FF,{clean_doc_out_col},&H00000000&,{bold_flag},{italic_flag},0,0,100,100,{(-0.4 + font_spacing):.1f},0,1,{clean_doc_bord},{clean_doc_shad},5,60,60,0,1
 Style: OutroQuote,Montserrat,{max(32, int(round(56 * scale_factor)))},&H00FFFFFF&,&H000000FF,&H00000000&,&H00000000&,-1,0,0,0,100,100,1.2,0,1,0,0,5,60,60,0,1
 
 [Events]
@@ -293,19 +306,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         # 1. Neon Green Glow / Gold 2-Tier / Red Script & Gold Italic Kinetic / Red Callout / Burgundy Box / Clean Doc / Hormozi
         if caption_style == "neon_green":
-            glow_ass = "&H0055FF33&"
+            glow_ass = preset.highlight_color_ass if custom_colors else "&H0055FF33&"
+            base_c = preset.primary_color_ass if custom_colors else "&H00FFFFFF&"
             for _, group, active_idx, w_start, w_end in _iter_word_events(words, grp_size, hold_cap, cap_end_cutoff):
                 x, y = _xy((w_start + w_end) / 2.0)
                 fg_parts, gl_parts = [], []
                 for j, tok in enumerate(group):
                     w_txt = _esc_ass(tok.word.upper())
                     if j == active_idx:
-                        fg_parts.append(f"{{\\b1\\c{glow_ass}\\fscx108\\fscy108}}{w_txt}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}")
+                        fg_parts.append(f"{{\\b1\\c{glow_ass}\\fscx108\\fscy108}}{w_txt}{{\\c{base_c}\\fscx100\\fscy100}}")
                     else:
                         fg_parts.append(w_txt)
                     gl_parts.append(w_txt)
                 events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\c{glow_ass}\\3c{glow_ass}\\bord6\\blur8\\shad0\\alpha&H68&}}{' '.join(gl_parts)}")
-                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\bord0\\shad0}}{' '.join(fg_parts)}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\c{base_c}\\bord0\\shad0}}{' '.join(fg_parts)}")
 
         elif caption_style == "gold_tier":
             gold_ass = "&H0048C8FF&" if not is_dark_ink else "&H002458C8&"
@@ -342,9 +356,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         elif caption_style in ("red_script", "gold_italic"):
             is_red = caption_style == "red_script"
-            hero_font = "Dancing Script" if is_red else "Playfair Display"
-            hero_italic = "\\i1" if not is_red else ""
-            if is_dark_ink:
+            hero_font = font_override or ("Dancing Script" if is_red else "Playfair Display")
+            hero_italic = "\\i0" if font_italic == "off" else ("\\i1" if (font_italic == "on" or not is_red) else "")
+            if custom_colors:
+                hero_col = preset.highlight_color_ass
+                glow_col = hero_col
+            elif is_dark_ink:
                 # High-contrast Crimson or Electric Purple when sitting inside bright/yellow boxes
                 hero_col = "&H00261CD4&" if is_red else preset.highlight_color_ass
                 glow_col = hero_col
@@ -369,7 +386,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         pw_shad = 0 if is_dark_ink else 2
                         lines_out.append(
                             f"{{\\fn{hero_font}{hero_italic}\\b1\\fs{script_big_size}\\c{hero_col}\\3c{glow_col}\\bord{pw_bord}\\blur{pw_blur}\\shad{pw_shad}{pop_tag}}}{clean_w}"
-                            f"{{\\fn{preset.font_name}\\i0\\fs{base_fs}\\c{base_ink_col}\\bord{base_bord}\\blur0\\shad0}}"
+                            f"{{\\fn{cap_font_family}\\i{1 if font_italic == 'on' else 0}\\fs{base_fs}\\c{base_ink_col}\\bord{base_bord}\\blur0\\shad0}}"
                         )
                     else:
                         lines_out.append(f"{{\\b1\\fs{base_fs}\\c{base_ink_col}\\bord{base_bord}\\shad0{pop_tag}}}{clean_w}")
@@ -470,7 +487,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     return " ".join(all_toks)
 
                 pre = [_esc_ass(t.word.upper()) for t in vis[:-1]]
-                base_dec = f"\\fnCourier Prime\\b1\\fs{dec_fs}\\an5\\pos({x},{y})\\c&H00FFFFFF&\\3c&H00000000&\\bord2.5\\shad2"
+                dec_fn = font_override or "Courier Prime"
+                base_dec = f"\\fn{dec_fn}\\b{1 if preset.bold_base else 0}\\i{1 if font_italic == 'on' else 0}\\fs{dec_fs}\\an5\\pos({x},{y})\\c{preset.primary_color_ass if custom_colors else '&H00FFFFFF&'}\\3c{preset.outline_color_ass}\\bord{preset.outline_width}\\shad{preset.shadow_depth}"
                 if t1 > w_start + 0.01:
                     msg1 = _fmt_decode(pre, f"{{\\c&H0078EE5A&}}{_esc_ass(s1)}{{\\c&H00FFFFFF&}}")
                     events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(t1)},Caption,,0,0,0,,{{{base_dec}}}{msg1}")
@@ -497,9 +515,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     for j, t in enumerate(bot_toks)
                 )
                 if top_s:
-                    events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fnBebas Neue\\b1\\fs{cond_fs}\\an5\\pos({x},{y - 26})\\c&H00FFFFFF&\\bord3\\shad2}}{top_s}")
+                    events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fn{font_override or 'Bebas Neue'}\\b1\\fs{cond_fs}\\an5\\pos({x},{y - 26})\\c&H00FFFFFF&\\bord3\\shad2}}{top_s}")
                 if bot_s:
-                    events.append(f"Dialogue: 2,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fnDancing Script\\b1\\fs{scr_fs}\\an5\\pos({x},{y + 30})\\c&H00FFFFFF&\\bord2\\shad2}}{bot_s}")
+                    events.append(f"Dialogue: 2,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fn{font_override or 'Dancing Script'}\\b1\\fs{scr_fs}\\an5\\pos({x},{y + 30})\\c&H00FFFFFF&\\bord2\\shad2}}{bot_s}")
 
         elif caption_style == "breathe":
             br_fs = max(38, int(round(cap_font_size * 1.06)))
@@ -527,15 +545,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         elif caption_style == "pod_magenta":
             pm_fs = max(46, int(round(cap_font_size * 1.28)))
+            pm_hl = preset.highlight_color_ass if custom_colors else "&H00F848FF&"
+            pm_base = preset.primary_color_ass if custom_colors else "&H00D028D8&"
             for _, group, active_idx, w_start, w_end in _iter_word_events(words, 2, hold_cap, cap_end_cutoff):
                 x, y = _xy((w_start + w_end) / 2.0)
                 row = " ".join(
-                    f"{{\\c&H00F848FF&\\fscx112\\fscy112}}{_esc_ass(t.word.upper())}{{\\fscx100\\fscy100}}"
+                    f"{{\\c{pm_hl}\\fscx112\\fscy112}}{_esc_ass(t.word.upper())}{{\\fscx100\\fscy100}}"
                     if j == active_idx
-                    else f"{{\\c&H00D028D8&}}{_esc_ass(t.word.upper())}"
+                    else f"{{\\c{pm_base}}}{_esc_ass(t.word.upper())}"
                     for j, t in enumerate(group)
                 )
-                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fnBebas Neue\\b1\\an5\\pos({x},{y})\\fs{pm_fs}\\3c&H00000000&\\bord5\\shad2}}{row}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fn{font_override or 'Bebas Neue'}\\b1\\an5\\pos({x},{y})\\fs{pm_fs}\\3c{preset.outline_color_ass}\\bord{max(2, preset.outline_width)}\\shad2}}{row}")
 
         elif caption_style == "crossline":
             cl_fs = max(30, int(round(cap_font_size * 0.78)))
@@ -587,15 +607,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\c&H0030C8FF&\\3c&H001848C8&\\bord3\\shad0\\fscx108\\fscy108\\t(0,90,\\fscx100\\fscy100)}}{txt}")
 
         elif caption_style == "beasty":
+            hl_b = preset.highlight_color_ass if custom_colors else "&H0044FF55&"
+            base_b = preset.primary_color_ass if custom_colors else "&H00FFFFFF&"
+            out_b = preset.outline_color_ass
             for g_num, group, active_idx, w_start, w_end in _iter_word_events(words, 2, hold_cap, cap_end_cutoff):
                 x, y = _xy((w_start + w_end) / 2.0)
                 ang = 2.5 if g_num % 2 == 0 else -2.5
                 txt = " ".join(
-                    f"{{\\c&H0044FF55&}}{_esc_ass(t.word.upper())}" if j == active_idx else f"{{\\c&H00FFFFFF&}}{_esc_ass(t.word.upper())}"
+                    f"{{\\c{hl_b}}}{_esc_ass(t.word.upper())}" if j == active_idx else f"{{\\c{base_b}}}{_esc_ass(t.word.upper())}"
                     for j, t in enumerate(group)
                 )
-                events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\frz{ang}\\bord7\\blur5\\3c&H00000000&\\shad0}}{txt}")
-                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\frz{ang}\\bord3\\shad0\\fscx118\\fscy118\\t(0,100,\\fscx100\\fscy100)}}{txt}")
+                events.append(f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\frz{ang}\\bord7\\blur5\\3c{out_b}\\shad0}}{txt}")
+                events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\an5\\pos({x},{y})\\frz{ang}\\bord{max(1, min(6, preset.outline_width))}\\3c{out_b}\\shad0\\fscx118\\fscy118\\t(0,100,\\fscx100\\fscy100)}}{txt}")
 
         else:  # "hormozi" & card defaults
             for _, group, active_idx, w_start, w_end in _iter_word_events(words, grp_size, hold_cap, cap_end_cutoff):

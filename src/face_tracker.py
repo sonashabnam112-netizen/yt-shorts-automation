@@ -1367,17 +1367,33 @@ def _apply_cinema_lut(bgr: np.ndarray, grade: str = "moody") -> np.ndarray:
     """Apply fast vectorized film color grading without FFmpeg double-pass overhead."""
     f = bgr.astype(np.float32) / 255.0
     if grade == "vintage":
-        # Desaturated warm film fade for White Header Strip look
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)[:, :, None] / 255.0
         f = f * 0.72 + gray * 0.28
         f = np.clip((f - 0.5) * 0.94 + 0.52, 0.06, 0.95)
         f[:, :, 2] = np.clip(f[:, :, 2] * 1.03, 0.0, 1.0)
         f[:, :, 0] = np.clip(f[:, :, 0] * 0.96, 0.0, 1.0)
     elif grade == "moody":
-        # Deep studio blacks, crisp contrast, subtle teal-warm separation
         f = np.clip((f - 0.48) * 1.18 + 0.46, 0.0, 1.0)
         f[:, :, 0] = np.clip(f[:, :, 0] * 0.95, 0.0, 1.0)
         f[:, :, 2] = np.clip(f[:, :, 2] * 1.04, 0.0, 1.0)
+    elif grade == "noir":
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)[:, :, None] / 255.0
+        c = np.clip((gray - 0.46) * 1.28 + 0.46, 0.0, 1.0)
+        return np.repeat((c * 255.0).astype(np.uint8), 3, axis=2)
+    elif grade == "warm":
+        f = np.clip((f - 0.49) * 1.08 + 0.50, 0.0, 1.0)
+        f[:, :, 2] = np.clip(f[:, :, 2] * 1.08 + 0.02, 0.0, 1.0)
+        f[:, :, 1] = np.clip(f[:, :, 1] * 1.02, 0.0, 1.0)
+        f[:, :, 0] = np.clip(f[:, :, 0] * 0.89, 0.0, 1.0)
+    elif grade == "cool":
+        f = np.clip((f - 0.49) * 1.10 + 0.49, 0.0, 1.0)
+        f[:, :, 0] = np.clip(f[:, :, 0] * 1.08 + 0.02, 0.0, 1.0)
+        f[:, :, 2] = np.clip(f[:, :, 2] * 0.91, 0.0, 1.0)
+    elif grade == "vivid":
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.28, 0.0, 255.0)
+        hsv[:, :, 2] = np.clip((hsv[:, :, 2] - 120.0) * 1.12 + 124.0, 0.0, 255.0)
+        return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
     return (f * 255.0).astype(np.uint8)
 
 
@@ -2006,37 +2022,129 @@ def apply_universal_frame_effects(
     reveal: str = "none",
     corner_radius: int = 0,
     color_grade: str = "natural",
+    vfx: str = "none",
+    border: str = "none",
 ) -> Path:
     """
     Universal post-reframe filter applicable to ANY aspect ratio and layout style:
-    - color_grade: 'natural', 'moody', or 'vintage'
+    - color_grade: 'natural', 'moody', 'vintage', 'noir', 'warm', 'cool', 'vivid'
     - corner_radius: 0..80 px rounded mask over pure black matte (scaled proportionally to target_w)
-    - reveal: 'none', 'shutter' (0.55s center-open), or 'slide' (0.45s cubic upward slide-in)
-    ('fade' is handled directly by FFmpeg fade=t=in with zero Python pass.)
+    - reveal: 'none', 'shutter', 'slide', 'zoom_in', 'blur_in', 'iris' ('fade' runs in FFmpeg)
+    - vfx: 'none', 'vignette', 'grain', 'cinema_fx', 'ken_burns', 'beat_flash', 'scanlines'
+    - border: 'none', 'white', 'gold', 'neon'
     """
     need_python_pass = (
-        (color_grade in ("moody", "vintage"))
+        (color_grade != "natural")
         or (corner_radius > 0)
-        or (reveal in ("shutter", "slide"))
+        or (reveal not in ("none", "fade"))
+        or (vfx != "none")
+        or (border != "none")
     )
     if not need_python_pass:
         return input_clip
 
-    fps, _ = _probe_video_meta(input_clip)
+    fps, total_frames = _probe_video_meta(input_clip)
     sf = min(target_w, target_h) / 1080.0
     rad = max(0, int(round(corner_radius * sf))) if corner_radius > 0 else 0
     rad = min(rad, min(target_w, target_h) // 4)
     corner_a = _make_rounded_mask(target_w, target_h, rad)[:, :, None].astype(np.uint16) if rad >= 4 else None
 
+    vig_mask: Optional[np.ndarray] = None
+    if vfx in ("vignette", "cinema_fx"):
+        yy = np.linspace(-1.0, 1.0, target_h, dtype=np.float32)[:, None]
+        xx = np.linspace(-1.0, 1.0, target_w, dtype=np.float32)[None, :]
+        dist2 = xx * xx + yy * yy
+        vig_mask = np.clip(1.05 - 0.36 * dist2, 0.38, 1.0)[:, :, None]
+
+    border_overlay: Optional[tuple[np.ndarray, np.ndarray]] = None
+    if border in ("white", "gold", "neon"):
+        thick = max(3, int(round(5 * sf)))
+        b_rad = rad if rad >= 4 else 2
+        outer_m = _make_rounded_mask(target_w, target_h, b_rad)
+        inner_m = np.zeros_like(outer_m)
+        if target_w > 2 * thick and target_h > 2 * thick:
+            inner_sub = _make_rounded_mask(target_w - 2 * thick, target_h - 2 * thick, max(0, b_rad - thick))
+            inner_m[thick : target_h - thick, thick : target_w - thick] = inner_sub
+        ring_a = np.clip(outer_m.astype(np.int16) - inner_m.astype(np.int16), 0, 255).astype(np.uint16)[:, :, None]
+        b_col = {
+            "white": (248, 248, 252),
+            "gold": (68, 204, 250),
+            "neon": (238, 211, 34),
+        }[border]
+        col_img = np.empty((target_h, target_w, 3), dtype=np.uint16)
+        col_img[:, :, 0] = b_col[0]
+        col_img[:, :, 1] = b_col[1]
+        col_img[:, :, 2] = b_col[2]
+        border_overlay = (col_img, ring_a)
+
+    iris_dist: Optional[np.ndarray] = None
+    if reveal == "iris":
+        yy = (np.arange(target_h, dtype=np.float32)[:, None] - target_h * 0.5)
+        xx = (np.arange(target_w, dtype=np.float32)[None, :] - target_w * 0.5)
+        iris_dist = np.sqrt(xx * xx + yy * yy)
+    iris_max_r = float(np.hypot(target_w * 0.5, target_h * 0.5))
+
+    rng = np.random.default_rng(42)
     shutter_frames = max(1, int(round(fps * 0.55)))
     slide_frames = max(1, int(round(fps * 0.45)))
+    zoom_frames = max(1, int(round(fps * 0.45)))
+    blur_frames = max(1, int(round(fps * 0.50)))
+    iris_frames = max(1, int(round(fps * 0.55)))
+    flash_frames = max(1, int(round(fps * 0.22)))
+
+    def _zoom_frame(img_bgr: np.ndarray, factor: float) -> np.ndarray:
+        if factor <= 1.001:
+            return img_bgr
+        cw = max(16, int(round(target_w / factor)))
+        ch = max(16, int(round(target_h / factor)))
+        x0 = (target_w - cw) // 2
+        y0 = (target_h - ch) // 2
+        return cv2.resize(img_bgr[y0 : y0 + ch, x0 : x0 + cw], (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
         out = frame
-        if color_grade in ("moody", "vintage"):
+        z_scale = 1.0
+        if vfx == "ken_burns" and total_frames > 1:
+            t_prog = min(1.0, idx / float(total_frames - 1))
+            z_scale *= 1.0 + 0.09 * t_prog
+        if reveal == "zoom_in" and idx < zoom_frames:
+            prog = idx / float(max(1, zoom_frames - 1))
+            u = 1.0 - (1.0 - prog) ** 3
+            z_scale *= 1.24 - 0.24 * u
+        if z_scale > 1.002:
+            out = _zoom_frame(out, z_scale)
+
+        if reveal == "blur_in" and idx < blur_frames:
+            prog = idx / float(max(1, blur_frames - 1))
+            k = int(round(29 * (1.0 - prog))) | 1
+            if k >= 3:
+                out = cv2.GaussianBlur(out, (k, k), 0)
+
+        if color_grade != "natural":
             out = _apply_cinema_lut(out, color_grade)
+
+        if vig_mask is not None:
+            out = np.clip(out.astype(np.float32) * vig_mask, 0, 255).astype(np.uint8)
+        if vfx in ("grain", "cinema_fx"):
+            noise = rng.integers(-11, 12, size=(target_h // 2, target_w // 2, 1), dtype=np.int16)
+            noise_up = cv2.resize(noise.astype(np.float32), (target_w, target_h), interpolation=cv2.INTER_NEAREST)[:, :, None]
+            out = np.clip(out.astype(np.float32) + noise_up, 0, 255).astype(np.uint8)
+        elif vfx == "scanlines":
+            if out is frame:
+                out = frame.copy()
+            out[::3, :, :] = (out[::3, :, :].astype(np.float32) * 0.72).astype(np.uint8)
+        elif vfx == "beat_flash" and idx < flash_frames:
+            prog = idx / float(max(1, flash_frames - 1))
+            boost = int(round(85 * ((1.0 - prog) ** 2)))
+            if boost > 0:
+                out = np.clip(out.astype(np.int16) + boost, 0, 255).astype(np.uint8)
+
         if corner_a is not None:
             out = ((out.astype(np.uint16) * corner_a) // 255).astype(np.uint8)
+        if border_overlay is not None:
+            b_col_img, b_ring_a = border_overlay
+            out = ((b_col_img * b_ring_a + out.astype(np.uint16) * (255 - b_ring_a)) // 255).astype(np.uint8)
+
         if reveal == "shutter" and idx < shutter_frames:
             prog = idx / float(max(1, shutter_frames - 1))
             u = prog * prog * (3.0 - 2.0 * prog)
@@ -2054,6 +2162,12 @@ def apply_universal_frame_effects(
                 slid = np.zeros_like(out)
                 slid[shift_y:target_h, :] = out[: target_h - shift_y, :]
                 out = slid
+        elif reveal == "iris" and idx < iris_frames and iris_dist is not None:
+            prog = idx / float(max(1, iris_frames - 1))
+            r_cur = max(18.0, iris_max_r * (prog * prog * (3.0 - 2.0 * prog)))
+            if out is frame:
+                out = frame.copy()
+            out[iris_dist > r_cur] = 0
         return out
 
     return _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)

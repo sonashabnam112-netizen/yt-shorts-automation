@@ -256,7 +256,109 @@ async function handleApi(request, env, path) {
       const videos = await fetchRawFolderVideos(env);
       const rawPresets = await env.BOT_STATE.get(`presets:${uid}`);
       const presets = rawPresets ? JSON.parse(rawPresets) : [];
-      return jsonResp({ ok: true, videos, presets });
+      const rawFonts = await env.BOT_STATE.get(`fonts:${uid}`);
+      const fonts = rawFonts ? JSON.parse(rawFonts) : [];
+      return jsonResp({ ok: true, videos, presets, fonts });
+    }
+
+    if (path === "/api/upload_font") {
+      const rawName = String(body.filename || "").trim();
+      const b64 = String(body.b64 || "").trim();
+      if (!rawName || !b64) return jsonResp({ ok: false, error: "Missing font file data." }, 400);
+      const extMatch = rawName.toLowerCase().match(/\.(ttf|otf)$/);
+      if (!extMatch) return jsonResp({ ok: false, error: "Only .ttf or .otf fonts are supported." }, 400);
+      if (b64.length > 6200000) return jsonResp({ ok: false, error: "Font file too large (max 4.5 MB)." }, 400);
+
+      const safeStem = rawName.replace(/\.(ttf|otf)$/i, "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 36) || "PhoneFont";
+      const ext = extMatch[1];
+      const fileName = `custom_${safeStem}.${ext}`;
+      const label = safeStem.replace(/[_-]+/g, " ").slice(0, 22);
+      const branch = env.GH_BRANCH || "main";
+
+      let storage = "gdrive";
+      let gdriveId = "";
+
+      // Try permanent commit into GitHub assets/fonts/ first
+      if (env.GH_PAT && env.GH_REPO) {
+        try {
+          const ghUrl = `https://api.github.com/repos/${env.GH_REPO}/contents/assets/fonts/${fileName}`;
+          const ghHeaders = {
+            Authorization: `Bearer ${env.GH_PAT}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "yt-shorts-telegram-bot",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+          };
+          let existingSha = "";
+          const chk = await fetch(`${ghUrl}?ref=${encodeURIComponent(branch)}`, { headers: ghHeaders });
+          if (chk.ok) {
+            const cj = await chk.json();
+            existingSha = cj?.sha || "";
+          }
+          const putResp = await fetch(ghUrl, {
+            method: "PUT",
+            headers: ghHeaders,
+            body: JSON.stringify({
+              message: `Upload custom phone font ${fileName}`,
+              content: b64,
+              branch,
+              ...(existingSha ? { sha: existingSha } : {}),
+            }),
+          });
+          if (putResp.ok) storage = "github";
+        } catch (e) {
+          console.log("GitHub font commit fallback to Drive:", e);
+        }
+      }
+
+      // Automatic Google Drive fallback if GH_PAT lacks contents:write
+      if (storage !== "github") {
+        const token = await getDriveAccessToken(env);
+        const parentId = env.READY_FOLDER_ID || env.RAW_FOLDER_ID;
+        const binStr = atob(b64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        const boundary = "ytfontbound_" + Date.now();
+        const metaPart = JSON.stringify({ name: `ytfont__${fileName}`, parents: [parentId] });
+        const enc = new TextEncoder();
+        const p1 = enc.encode(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metaPart}\r\n--${boundary}\r\nContent-Type: font/ttf\r\n\r\n`);
+        const p2 = enc.encode(`\r\n--${boundary}--`);
+        const multi = new Uint8Array(p1.length + bytes.length + p2.length);
+        multi.set(p1, 0);
+        multi.set(bytes, p1.length);
+        multi.set(p2, p1.length + bytes.length);
+        const upResp = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": `multipart/related; boundary=${boundary}`,
+          },
+          body: multi,
+        });
+        if (!upResp.ok) {
+          return jsonResp({ ok: false, error: `Font upload failed: ${await upResp.text()}` }, 502);
+        }
+        const upJson = await upResp.json();
+        gdriveId = upJson.id || "";
+      }
+
+      const rawFonts = await env.BOT_STATE.get(`fonts:${uid}`);
+      let fonts = rawFonts ? JSON.parse(rawFonts) : [];
+      fonts = fonts.filter((f) => f.file !== fileName);
+      const fontObj = { label, file: fileName, gdriveId, storage };
+      fonts.unshift(fontObj);
+      fonts = fonts.slice(0, 20);
+      await env.BOT_STATE.put(`fonts:${uid}`, JSON.stringify(fonts));
+      return jsonResp({ ok: true, font: fontObj, fonts });
+    }
+
+    if (path === "/api/delete_font") {
+      const targetFile = String(body.file || "").trim();
+      const rawFonts = await env.BOT_STATE.get(`fonts:${uid}`);
+      let fonts = rawFonts ? JSON.parse(rawFonts) : [];
+      fonts = fonts.filter((f) => f.file !== targetFile);
+      await env.BOT_STATE.put(`fonts:${uid}`, JSON.stringify(fonts));
+      return jsonResp({ ok: true, fonts });
     }
 
     if (path === "/api/presets") {
@@ -287,10 +389,22 @@ async function handleApi(request, env, path) {
         kx: cfg.kineticExtras ? "on" : "off",
         reveal: cfg.reveal || "none",
         corners: Number(cfg.corners || 0),
+        border: cfg.border || "none",
         grade: cfg.grade || "natural",
+        vfx: cfg.vfx || "none",
         cap_pos: cfg.capPos || "auto",
         cap_size: cfg.capSize || "md",
         cap_case: cfg.capCase || "auto",
+        font: cfg.font || "auto",
+        font_id: cfg.fontId || "",
+        fbold: cfg.fBold || "auto",
+        fital: cfg.fItal || "auto",
+        fcol: cfg.fCol || "",
+        fhl: cfg.fHl || "",
+        fout: Number(cfg.fOut !== undefined ? cfg.fOut : -1),
+        fout_col: cfg.fOutCol || "",
+        fshad: Number(cfg.fShad !== undefined ? cfg.fShad : -1),
+        fsp: Number(cfg.fSp || 0),
         wm: String(cfg.wm || "").trim().slice(0, 40),
         focus: String(cfg.focus || "").trim().slice(0, 200),
         hook: cfg.hookMode || "auto",
@@ -894,6 +1008,9 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
 <title>YT Shorts Studio</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Courier+Prime:ital,wght@0,700;1,700&family=Dancing+Script:wght@700&family=JetBrains+Mono:wght@700&family=Montserrat:ital,wght@0,600;0,800;1,700&family=Noto+Sans:ital,wght@0,500;0,700;1,600&family=Playfair+Display:ital,wght@0,700;1,700&display=swap" rel="stylesheet" />
 <style>
   :root {
     --bg: #0b0d14; --surface: #141824; --surface2: #1c2233; --border: rgba(255,255,255,.09);
@@ -937,6 +1054,23 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
   }
   .grade-moody { filter: contrast(1.16) saturate(0.95) brightness(0.94); }
   .grade-vintage { filter: sepia(0.28) contrast(0.94) brightness(1.03) saturate(0.85); }
+  .grade-noir { filter: grayscale(1) contrast(1.28) brightness(0.96); }
+  .grade-warm { filter: sepia(0.18) saturate(1.18) brightness(1.03) contrast(1.06); }
+  .grade-cool { filter: hue-rotate(12deg) saturate(0.95) contrast(1.08) brightness(1.01); }
+  .grade-vivid { filter: saturate(1.32) contrast(1.12); }
+
+  /* VFX Layer */
+  .vfx-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 6; display: none; }
+  .vfx-vig { background: radial-gradient(circle, rgba(0,0,0,0) 48%, rgba(0,0,0,.62) 100%); }
+  .vfx-grain { background-image: repeating-radial-gradient(circle at 0 0, rgba(255,255,255,.045) 0, rgba(0,0,0,.045) 2px); mix-blend-mode: overlay; }
+  .vfx-scan { background: repeating-linear-gradient(0deg, rgba(0,0,0,.28) 0px, rgba(0,0,0,.28) 1px, transparent 1px, transparent 3px); }
+  @keyframes animKen { from { transform: scale(1); } to { transform: scale(1.09); } }
+  .vfx-ken { animation: animKen 6s ease-in-out infinite alternate; }
+  @keyframes animFlash { 0% { filter: brightness(2.1); } 100% { filter: brightness(1); } }
+  .vfx-flash { animation: animFlash .35s ease-out both; }
+  .bdr-white { box-shadow: inset 0 0 0 2.5px #f8fafc !important; }
+  .bdr-gold  { box-shadow: inset 0 0 0 2.5px #facc15 !important; }
+  .bdr-neon  { box-shadow: inset 0 0 0 2.5px #22d3ee !important; }
 
   /* Speaker Stage SVG */
   .cam-single { position: relative; width: 100%; height: 100%; overflow: hidden; }
@@ -1027,12 +1161,18 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
   .cs-clean_doc .cw.act { color: #fff; transform: none; }
 
   /* Reveal Animations */
-  @keyframes animShutter { from { clip-path: inset(50% 0 50% 0); } to { clip-path: inset(0 0 0 0); } }
+  @keyframes animShutter { from { clip-path: inset(49% 0 49% 0); } to { clip-path: inset(0 0 0 0); } }
   @keyframes animFade { from { opacity: 0; } to { opacity: 1; } }
   @keyframes animSlide { from { transform: translateY(35%); opacity: .4; } to { transform: translateY(0); opacity: 1; } }
+  @keyframes animZoomIn { from { transform: scale(1.26); opacity: .7; } to { transform: scale(1); opacity: 1; } }
+  @keyframes animBlurIn { from { filter: blur(8px); opacity: .65; } to { filter: blur(0); opacity: 1; } }
+  @keyframes animIris { from { clip-path: circle(6% at 50% 50%); } to { clip-path: circle(78% at 50% 50%); } }
   .rev-shutter { animation: animShutter .55s cubic-bezier(.22,1,.36,1) both; }
   .rev-fade    { animation: animFade .55s ease both; }
   .rev-slide   { animation: animSlide .45s cubic-bezier(.22,1,.36,1) both; }
+  .rev-zoom_in { animation: animZoomIn .45s cubic-bezier(.22,1,.36,1) both; }
+  .rev-blur_in { animation: animBlurIn .50s ease-out both; }
+  .rev-iris    { animation: animIris .55s cubic-bezier(.22,1,.36,1) both; }
 
   /* Tabs & Form Sections */
   .tabs { display: flex; gap: 6px; padding: 10px 14px 4px; overflow-x: auto; scrollbar-width: none; }
@@ -1085,6 +1225,14 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
   .btn-test { background: var(--surface2); color: #fff; border: 1px solid var(--border); }
   .btn-go { background: linear-gradient(135deg, #7c5cff, #ec4899); color: #fff; flex: 1.4; }
   .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .step-nav { display: flex; gap: 8px; margin: 10px 0 6px; }
+  .btn-step { flex: 1; padding: 11px 12px; border-radius: 11px; font-size: 13px; font-weight: 700; cursor: pointer; border: 1px solid var(--border); background: var(--surface2); color: #fff; }
+  .btn-next { background: linear-gradient(135deg, #0ea5e9, #7c5cff); border: 0; color: #fff; }
+  .swatch-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 5px; }
+  .sw { width: 24px; height: 24px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 800; color: #fff; background: var(--surface2); }
+  .sw.sel { border-color: #fff; box-shadow: 0 0 0 2px var(--accent); transform: scale(1.1); }
+  .cfont-chip { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 9px; border-radius: 10px; background: var(--surface2); border: 1.5px solid transparent; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+  .cfont-chip.sel { border-color: var(--accent); background: rgba(124,92,255,.18); }
   .toast { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); background: #1e293b; color: #fff; border: 1px solid var(--accent2); padding: 8px 14px; border-radius: 99px; font-size: 12px; z-index: 50; display: none; }
 </style>
 </head>
@@ -1105,6 +1253,7 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
         <div id="stageContent" class="cam-single"></div>
         <div id="pipOverlay" class="pip-box" style="display:none"></div>
         <div id="neonLine" class="neon-line" style="display:none"></div>
+        <div id="vfxOverlay" class="vfx-overlay"></div>
         <div id="hookOverlay" class="hook-overlay" style="display:none">HOW POLICE <span>INTERROGATED</span> HIM</div>
         <div id="glassBar" class="glass-player-bar" style="display:none">
           <span>▶</span><div class="glass-track"><div class="glass-fill"></div></div><span>0:24/0:52</span>
@@ -1117,10 +1266,10 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
 </div>
 
 <div class="tabs">
-  <div class="tab active" onclick="openTab(0, this)">🎥 Video & AI</div>
-  <div class="tab" onclick="openTab(1, this)">✨ Frame & Filters</div>
-  <div class="tab" onclick="openTab(2, this)">💬 Captions & Brand</div>
-  <div class="tab" onclick="openTab(3, this)">⭐ Presets</div>
+  <div class="tab active" onclick="openTab(0)">🎥 Video & AI</div>
+  <div class="tab" onclick="openTab(1)">✨ Frame & FX</div>
+  <div class="tab" onclick="openTab(2)">🔤 Fonts & Caps</div>
+  <div class="tab" onclick="openTab(3)">⭐ Hook & Presets</div>
 </div>
 
 <!-- TAB 0: VIDEO & AI -->
@@ -1129,6 +1278,7 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
     <p class="sec-title">1. Source Video (Google Drive Raw_Videos)</p>
     <input type="search" id="vidSearch" placeholder="🔍 Search Drive videos..." oninput="renderVideos()" />
     <div id="vidList" style="max-height:190px;overflow-y:auto;margin-top:4px"><div style="font-size:12px;color:var(--muted);padding:10px 2px">Loading videos...</div></div>
+    <div id="vidPickedBar" style="display:none;margin-top:8px;padding:7px 10px;border-radius:9px;background:rgba(34,211,238,.12);border:1px solid rgba(34,211,238,.35);font-size:11.5px;color:#67e8f9"></div>
   </div>
   <div class="card">
     <p class="sec-title">2. Clip Duration & Count</p>
@@ -1146,9 +1296,12 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
     <p class="sec-title" style="margin-top:10px">AI Topic / Hook Focus (Optional)</p>
     <input type="text" id="focusInp" placeholder="e.g. Only pick intense story or controversial answers" oninput="cfg.focus=this.value" />
   </div>
+  <div class="step-nav">
+    <button class="btn-step btn-next" id="btnNext0" onclick="openTab(1)">Next: Frame & Effects →</button>
+  </div>
 </div>
 
-<!-- TAB 1: FRAME, REVEAL, CORNERS, TRACKING & STYLE -->
+<!-- TAB 1: FRAME, REVEAL, CORNERS, VFX, TRACKING & STYLE -->
 <div class="panel" id="tab1">
   <div class="card">
     <p class="sec-title">Aspect Ratio (Works With All Filters Below)</p>
@@ -1160,25 +1313,49 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
     </div>
   </div>
   <div class="card">
-    <p class="sec-title">Universal Filters (Any Aspect Ratio)</p>
-    <div style="font-size:11px;color:var(--muted);margin-bottom:5px">🎞️ Intro Reveal Effect</div>
+    <p class="sec-title">Universal Filters & Effects (Any Aspect Ratio)</p>
+    <div style="font-size:11px;color:var(--muted);margin-bottom:5px">🎞️ Intro Reveal Effect (7)</div>
     <div class="grid-4" id="revOpts">
       <div class="opt sel" onclick="setKey('reveal','none',this,true)">Instant</div>
       <div class="opt" onclick="setKey('reveal','shutter',this,true)">Shutter</div>
       <div class="opt" onclick="setKey('reveal','slide',this,true)">Slide Up</div>
       <div class="opt" onclick="setKey('reveal','fade',this,true)">Fade In</div>
+      <div class="opt" onclick="setKey('reveal','zoom_in',this,true)">Zoom Punch</div>
+      <div class="opt" onclick="setKey('reveal','blur_in',this,true)">Blur Focus</div>
+      <div class="opt" onclick="setKey('reveal','iris',this,true)">Iris Circle</div>
     </div>
-    <div style="font-size:11px;color:var(--muted);margin:9px 0 5px">🟦 Rounded Frame Corners</div>
-    <div class="grid-3" id="crnOpts">
-      <div class="opt sel" onclick="setKey('corners',0,this)">Sharp (0px)</div>
-      <div class="opt" onclick="setKey('corners',28,this)">Soft (28px)</div>
-      <div class="opt" onclick="setKey('corners',52,this)">Pill (52px)</div>
+    <div style="font-size:11px;color:var(--muted);margin:9px 0 5px">✨ Motion & Cinema VFX</div>
+    <div class="grid-4" id="vfxOpts">
+      <div class="opt sel" onclick="setKey('vfx','none',this)">None</div>
+      <div class="opt" onclick="setKey('vfx','vignette',this)">Vignette</div>
+      <div class="opt" onclick="setKey('vfx','grain',this)">Film Grain</div>
+      <div class="opt" onclick="setKey('vfx','cinema_fx',this)">Vig + Grain</div>
+      <div class="opt" onclick="setKey('vfx','ken_burns',this)">Slow Zoom</div>
+      <div class="opt" onclick="setKey('vfx','beat_flash',this)">Intro Flash</div>
+      <div class="opt" onclick="setKey('vfx','scanlines',this)">CRT Scan</div>
     </div>
-    <div style="font-size:11px;color:var(--muted);margin:9px 0 5px">🎨 Color Grade</div>
-    <div class="grid-3" id="grdOpts">
+    <div style="font-size:11px;color:var(--muted);margin:9px 0 5px">🟦 Rounded Frame Corners & Border Ring</div>
+    <div class="grid-4" id="crnOpts">
+      <div class="opt sel" onclick="setKey('corners',0,this)">Sharp 0</div>
+      <div class="opt" onclick="setKey('corners',20,this)">Subtle 20</div>
+      <div class="opt" onclick="setKey('corners',34,this)">Soft 34</div>
+      <div class="opt" onclick="setKey('corners',54,this)">Pill 54</div>
+    </div>
+    <div class="grid-4" style="margin-top:6px" id="bdrOpts">
+      <div class="opt sel" onclick="setKey('border','none',this)">No Border</div>
+      <div class="opt" onclick="setKey('border','white',this)">⬜ White</div>
+      <div class="opt" onclick="setKey('border','gold',this)">🟨 Gold</div>
+      <div class="opt" onclick="setKey('border','neon',this)">🟦 Neon</div>
+    </div>
+    <div style="font-size:11px;color:var(--muted);margin:9px 0 5px">🎨 Color Grade / LUT (7)</div>
+    <div class="grid-4" id="grdOpts">
       <div class="opt sel" onclick="setKey('grade','natural',this)">Natural</div>
       <div class="opt" onclick="setKey('grade','moody',this)">Moody</div>
       <div class="opt" onclick="setKey('grade','vintage',this)">Vintage</div>
+      <div class="opt" onclick="setKey('grade','noir',this)">B&W Noir</div>
+      <div class="opt" onclick="setKey('grade','warm',this)">Warm Sun</div>
+      <div class="opt" onclick="setKey('grade','cool',this)">Cool Tech</div>
+      <div class="opt" onclick="setKey('grade','vivid',this)">Vivid Pop</div>
     </div>
   </div>
   <div class="card">
@@ -1200,9 +1377,13 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
       <div class="opt" onclick="setKey('visualStyle','debate_glow',this)">⚔️ Debate Glow</div>
     </div>
   </div>
+  <div class="step-nav">
+    <button class="btn-step" onclick="openTab(0)">← Back</button>
+    <button class="btn-step btn-next" onclick="openTab(2)">Next: Fonts & Captions →</button>
+  </div>
 </div>
 
-<!-- TAB 2: CAPTIONS, HOOK & BRANDING -->
+<!-- TAB 2: FONTS, FONT UPLOAD & CAPTIONS -->
 <div class="panel" id="tab2">
   <div class="card">
     <p class="sec-title">Language & Caption Style</p>
@@ -1223,7 +1404,93 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
       <div class="opt" onclick="setKey('captionStyle','deep_diver',this)">📏 Deep Diver</div>
       <div class="opt" onclick="setKey('captionStyle','handwritten_wave',this)">✍️ Handwritten</div>
       <div class="opt" onclick="setKey('captionStyle','typewriter',this)">👾 Typewriter</div>
-      <div class="opt" onclick="setKey('captionStyle','clean_doc',this)">🕊️ Clean Doc</div>
+      <div class="opt" onclick="setKey('captionStyle','clean_doc',this)">🕊️ Clean Minimal</div>
+    </div>
+  </div>
+  <div class="card">
+    <p class="sec-title">Font Picker & Phone Font Upload (.ttf / .otf)</p>
+    <div class="grid-2" id="fontOpts">
+      <div class="opt sel" onclick="setFont('auto','',this)">✨ Auto Default</div>
+      <div class="opt" style="font-family:Montserrat,sans-serif" onclick="setFont('montserrat','',this)">Montserrat</div>
+      <div class="opt" style="font-family:'Bebas Neue',sans-serif;letter-spacing:.8px" onclick="setFont('bebas','',this)">BEBAS NEUE</div>
+      <div class="opt" style="font-family:'Playfair Display',serif;font-style:italic" onclick="setFont('playfair','',this)">Playfair Serif</div>
+      <div class="opt" style="font-family:'Dancing Script',cursive;font-size:13px" onclick="setFont('dancing','',this)">Dancing Script</div>
+      <div class="opt" style="font-family:'Courier Prime',monospace" onclick="setFont('courier','',this)">Courier Prime</div>
+      <div class="opt" style="font-family:'JetBrains Mono',monospace" onclick="setFont('jetbrains','',this)">JetBrains Mono</div>
+      <div class="opt" style="font-family:'Noto Sans',sans-serif" onclick="setFont('noto','',this)">Noto Clean</div>
+    </div>
+    <div id="customFontsList" class="grid-2" style="margin-top:6px"></div>
+    <input type="file" id="fontFileInp" accept=".ttf,.otf" style="display:none" onchange="uploadPhoneFont(this)" />
+    <button id="btnUpFont" class="btn-step" style="width:100%;margin-top:8px;border:1px dashed var(--accent2);color:#67e8f9" onclick="document.getElementById('fontFileInp').click()">📤 Upload Font From Phone (.ttf / .otf)</button>
+  </div>
+  <div class="card">
+    <p class="sec-title">Font Studio Controls (Live Preview)</p>
+    <div style="font-size:11px;color:var(--muted);margin-bottom:4px">Weight & Italic</div>
+    <div class="grid-3" id="fboldOpts">
+      <div class="opt sel" onclick="setKey('fBold','auto',this)">Auto Wt</div>
+      <div class="opt" onclick="setKey('fBold','on',this)">Bold</div>
+      <div class="opt" onclick="setKey('fBold','off',this)">Regular</div>
+    </div>
+    <div class="grid-3" style="margin-top:6px" id="fitalOpts">
+      <div class="opt sel" onclick="setKey('fItal','auto',this)">Auto Style</div>
+      <div class="opt" onclick="setKey('fItal','on',this)"><i>Italic</i></div>
+      <div class="opt" onclick="setKey('fItal','off',this)">Normal</div>
+    </div>
+    <div style="font-size:11px;color:var(--muted);margin:9px 0 4px">Text Color & Highlight Color</div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <span style="font-size:11px;color:var(--muted)">Text:</span>
+      <div class="swatch-row" id="fcolSw">
+        <div class="sw sel" onclick="setSw('fCol','',this)">Auto</div>
+        <div class="sw" style="background:#ffffff" onclick="setSw('fCol','#ffffff',this)"></div>
+        <div class="sw" style="background:#facc15" onclick="setSw('fCol','#facc15',this)"></div>
+        <div class="sw" style="background:#4ade80" onclick="setSw('fCol','#4ade80',this)"></div>
+        <div class="sw" style="background:#38bdf8" onclick="setSw('fCol','#38bdf8',this)"></div>
+        <div class="sw" style="background:#f472b6" onclick="setSw('fCol','#f472b6',this)"></div>
+        <div class="sw" style="background:#111827" onclick="setSw('fCol','#111827',this)"></div>
+        <input type="color" id="fcolPick" value="#ffffff" style="width:24px;height:24px;padding:0;border:0;background:transparent" oninput="cfg.fCol=this.value;renderPreview()" />
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px">
+      <span style="font-size:11px;color:var(--muted)">Active:</span>
+      <div class="swatch-row" id="fhlSw">
+        <div class="sw sel" onclick="setSw('fHl','',this)">Auto</div>
+        <div class="sw" style="background:#facc15" onclick="setSw('fHl','#facc15',this)"></div>
+        <div class="sw" style="background:#22d3ee" onclick="setSw('fHl','#22d3ee',this)"></div>
+        <div class="sw" style="background:#4ade80" onclick="setSw('fHl','#4ade80',this)"></div>
+        <div class="sw" style="background:#ec4899" onclick="setSw('fHl','#ec4899',this)"></div>
+        <div class="sw" style="background:#ef4444" onclick="setSw('fHl','#ef4444',this)"></div>
+        <div class="sw" style="background:#a855f7" onclick="setSw('fHl','#a855f7',this)"></div>
+        <input type="color" id="fhlPick" value="#facc15" style="width:24px;height:24px;padding:0;border:0;background:transparent" oninput="cfg.fHl=this.value;renderPreview()" />
+      </div>
+    </div>
+    <div style="font-size:11px;color:var(--muted);margin:9px 0 4px">Stroke Outline, Shadow & Tracking</div>
+    <div class="grid-4" id="foutOpts">
+      <div class="opt sel" onclick="setKey('fOut',-1,this)">Auto Out</div>
+      <div class="opt" onclick="setKey('fOut',0,this)">No Stroke</div>
+      <div class="opt" onclick="setKey('fOut',3,this)">Thin 3px</div>
+      <div class="opt" onclick="setKey('fOut',7,this)">Heavy 7px</div>
+    </div>
+    <div class="grid-4" style="margin-top:6px" id="fshadOpts">
+      <div class="opt sel" onclick="setKey('fShad',-1,this)">Auto Shad</div>
+      <div class="opt" onclick="setKey('fShad',0,this)">Flat 0</div>
+      <div class="opt" onclick="setKey('fShad',2,this)">Soft 2</div>
+      <div class="opt" onclick="setKey('fShad',5,this)">Deep 5</div>
+    </div>
+    <div class="grid-4" style="margin-top:6px" id="fspOpts">
+      <div class="opt" onclick="setKey('fSp',-1,this)">Tight -1</div>
+      <div class="opt sel" onclick="setKey('fSp',0,this)">Normal 0</div>
+      <div class="opt" onclick="setKey('fSp',2.5,this)">Wide +2.5</div>
+      <div class="opt" onclick="setKey('fSp',5,this)">Ultra +5</div>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px">
+      <span style="font-size:11px;color:var(--muted)">Stroke Color:</span>
+      <div class="swatch-row" id="foutColSw">
+        <div class="sw sel" onclick="setSw('fOutCol','',this)">Auto</div>
+        <div class="sw" style="background:#000000" onclick="setSw('fOutCol','#000000',this)"></div>
+        <div class="sw" style="background:#ffffff" onclick="setSw('fOutCol','#ffffff',this)"></div>
+        <div class="sw" style="background:#1e1b4b" onclick="setSw('fOutCol','#1e1b4b',this)"></div>
+        <div class="sw" style="background:#7c3aed" onclick="setSw('fOutCol','#7c3aed',this)"></div>
+      </div>
     </div>
   </div>
   <div class="card">
@@ -1245,6 +1512,14 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
       <div class="opt" onclick="setKey('capCase','lower',this)">lowercase</div>
     </div>
   </div>
+  <div class="step-nav">
+    <button class="btn-step" onclick="openTab(1)">← Back</button>
+    <button class="btn-step btn-next" onclick="openTab(3)">Next: Hook & Presets →</button>
+  </div>
+</div>
+
+<!-- TAB 3: HOOK, BRANDING & SAVED PRESETS -->
+<div class="panel" id="tab3">
   <div class="card">
     <p class="sec-title">Hook Header, Watermark & Audio</p>
     <div class="grid-4" id="hkOpts">
@@ -1264,10 +1539,6 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
       <div id="swNorm" class="switch on" onclick="toggleBool('norm','swNorm')"></div>
     </div>
   </div>
-</div>
-
-<!-- TAB 3: SAVED PRESETS -->
-<div class="panel" id="tab3">
   <div class="card">
     <p class="sec-title">Save Current Setup as 1-Tap Preset</p>
     <div style="display:flex;gap:6px">
@@ -1278,6 +1549,9 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
   <div class="card">
     <p class="sec-title">Your Saved Presets</p>
     <div id="presetList"><div style="font-size:12px;color:var(--muted)">No saved presets yet.</div></div>
+  </div>
+  <div class="step-nav">
+    <button class="btn-step" onclick="openTab(2)">← Back to Fonts & Captions</button>
   </div>
 </div>
 
@@ -1292,16 +1566,31 @@ if (tg) { tg.ready(); tg.expand(); }
 
 let videos = [];
 let presets = [];
+let customFonts = [];
+let loadedFontMap = {};
 let simForceSplit = false;
 let simSpeakerRight = false;
 let capTick = 0;
 
+const FONT_CSS_MAP = {
+  auto: "",
+  montserrat: "'Montserrat', sans-serif",
+  bebas: "'Bebas Neue', sans-serif",
+  playfair: "'Playfair Display', serif",
+  dancing: "'Dancing Script', cursive",
+  courier: "'Courier Prime', monospace",
+  jetbrains: "'JetBrains Mono', monospace",
+  noto: "'Noto Sans', sans-serif"
+};
+
 const cfg = {
   fileId: "", fileName: "", transcriptId: "",
   aspectRatio: "9x16", faceTracking: "single", visualStyle: "crop",
-  reveal: "none", corners: 0, grade: "natural",
+  reveal: "none", corners: 0, border: "none", grade: "natural", vfx: "none",
   captionLang: "english", captionStyle: "hormozi",
   capPos: "auto", capSize: "md", capCase: "auto",
+  font: "auto", fontId: "",
+  fBold: "auto", fItal: "auto", fCol: "", fHl: "", fOut: -1, fOutCol: "", fShad: -1, fSp: 0,
   hookMode: "auto", hookText: "", wm: "",
   kineticExtras: true, norm: true,
   minS: 25, maxS: 70, maxC: 0, focus: ""
@@ -1320,9 +1609,10 @@ function toast(msg) {
   setTimeout(() => { t.style.display = "none"; }, 2800);
 }
 
-function openTab(idx, el) {
+function openTab(idx) {
   document.querySelectorAll(".tab").forEach((t, i) => t.classList.toggle("active", i === idx));
   document.querySelectorAll(".panel").forEach((p, i) => p.classList.toggle("active", i === idx));
+  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 function selInParent(el) {
@@ -1340,6 +1630,18 @@ function setKey(k, v, el, replay = false) {
   renderPreview();
   if (replay) replayReveal();
 }
+function setFont(fontVal, fontId, el) {
+  cfg.font = fontVal;
+  cfg.fontId = fontId || "";
+  document.querySelectorAll("#fontOpts .opt, #customFontsList .cfont-chip").forEach(c => c.classList.remove("sel"));
+  if (el) el.classList.add("sel");
+  renderPreview();
+}
+function setSw(k, v, el) {
+  cfg[k] = v;
+  selInParent(el);
+  renderPreview();
+}
 function setDur(mn, mx, el) { cfg.minS = mn; cfg.maxS = mx; selInParent(el); }
 function setMaxC(c, el) { cfg.maxC = c; selInParent(el); }
 function toggleBool(k, swId) {
@@ -1354,7 +1656,7 @@ function toggleSimView() {
 }
 function replayReveal() {
   const box = document.getElementById("videoInner");
-  box.classList.remove("rev-shutter", "rev-fade", "rev-slide");
+  box.classList.remove("rev-shutter", "rev-fade", "rev-slide", "rev-zoom_in", "rev-blur_in", "rev-iris");
   void box.offsetWidth;
   if (cfg.reveal && cfg.reveal !== "none") box.classList.add("rev-" + cfg.reveal);
 }
@@ -1368,9 +1670,9 @@ function renderPreview() {
   const radScale = cfg.corners ? Math.round(cfg.corners * 0.38) : 0;
   inner.style.borderRadius = radScale + "px";
   pbox.style.borderRadius = radScale + "px";
-  inner.classList.remove("grade-moody", "grade-vintage");
-  if (cfg.grade === "moody") inner.classList.add("grade-moody");
-  if (cfg.grade === "vintage") inner.classList.add("grade-vintage");
+  inner.classList.remove("grade-moody", "grade-vintage", "grade-noir", "grade-warm", "grade-cool", "grade-vivid", "bdr-white", "bdr-gold", "bdr-neon");
+  if (cfg.grade && cfg.grade !== "natural") inner.classList.add("grade-" + cfg.grade);
+  if (cfg.border && cfg.border !== "none") inner.classList.add("bdr-" + cfg.border);
 
   const isSplitNow = (cfg.faceTracking === "fixed_split") || (cfg.faceTracking === "split" && simForceSplit);
   document.getElementById("btnModeSplit").classList.toggle("active", isSplitNow);
@@ -1383,6 +1685,17 @@ function renderPreview() {
     const shift = cfg.faceTracking === "single" && simSpeakerRight ? "-50%" : "0%";
     stage.innerHTML = '<div class="cam-pan" style="transform:translateX(' + shift + ')"><div class="cam-half cam-left">' + SVG_HOST + '</div><div class="cam-half cam-right">' + SVG_GUEST + '</div></div>';
   }
+
+  stage.classList.remove("vfx-ken", "vfx-flash");
+  const vfxEl = document.getElementById("vfxOverlay");
+  vfxEl.className = "vfx-overlay";
+  vfxEl.style.display = "none";
+  if (cfg.vfx === "vignette") { vfxEl.className = "vfx-overlay vfx-vig"; vfxEl.style.display = "block"; }
+  else if (cfg.vfx === "grain") { vfxEl.className = "vfx-overlay vfx-grain"; vfxEl.style.display = "block"; }
+  else if (cfg.vfx === "cinema_fx") { vfxEl.className = "vfx-overlay vfx-vig vfx-grain"; vfxEl.style.display = "block"; }
+  else if (cfg.vfx === "scanlines") { vfxEl.className = "vfx-overlay vfx-scan"; vfxEl.style.display = "block"; }
+  else if (cfg.vfx === "ken_burns") { stage.classList.add("vfx-ken"); }
+  else if (cfg.vfx === "beat_flash") { stage.classList.add("vfx-flash"); }
 
   document.getElementById("neonLine").style.display = (cfg.visualStyle === "neon_seam" && isSplitNow) ? "block" : "none";
   const pip = document.getElementById("pipOverlay");
@@ -1412,12 +1725,33 @@ function renderCaptionWords() {
   const raw = cfg.captionLang === "hinglish" ? ["Aaj", "baat", "karenge"] : ["to", "get", "started"];
   const actIdx = capTick % raw.length;
   const isAllCaps = ["hormozi", "marker_lavender", "beasty", "popline"].includes(cfg.captionStyle);
+  const fCss = loadedFontMap[cfg.font] ? ("'" + loadedFontMap[cfg.font] + "', sans-serif") : (FONT_CSS_MAP[cfg.font] || "");
+  let st = "";
+  if (fCss) st += "font-family:" + fCss + ";";
+  if (cfg.fBold === "on") st += "font-weight:900;";
+  else if (cfg.fBold === "off") st += "font-weight:400;";
+  if (cfg.fItal === "on") st += "font-style:italic;";
+  else if (cfg.fItal === "off") st += "font-style:normal;";
+  if (cfg.fSp) st += "letter-spacing:" + (cfg.fSp * 0.45) + "px;";
+  const outC = cfg.fOutCol || "#000000";
+  const shPx = cfg.fShad > 0 ? cfg.fShad : (cfg.fShad === 0 ? 0 : 2);
+  let ts = "";
+  if (cfg.fOut === 0 && shPx === 0) ts = "none";
+  else if (cfg.fOut > 0 || cfg.fOutCol || cfg.fShad >= 0) {
+    const o = cfg.fOut > 0 ? Math.max(1, Math.round(cfg.fOut * 0.25)) : 1;
+    ts = o + "px 0 0 " + outC + ",-" + o + "px 0 0 " + outC + ",0 " + o + "px 0 " + outC + ",0 -" + o + "px 0 " + outC + ",0 " + shPx + "px " + (shPx + 1) + "px rgba(0,0,0,.85)";
+  }
   wrap.innerHTML = raw.map((w, i) => {
     let txt = w;
     if (cfg.capCase === "upper" || (cfg.capCase === "auto" && isAllCaps)) txt = w.toUpperCase();
     else if (cfg.capCase === "lower") txt = w.toLowerCase();
-    const cls = i === actIdx ? "cw act" : (i < actIdx ? "cw done" : "cw");
-    return '<span class="' + cls + '">' + txt + '</span>';
+    const isAct = i === actIdx;
+    const cls = isAct ? "cw act" : (i < actIdx ? "cw done" : "cw");
+    let wSt = st;
+    if (isAct && cfg.fHl) wSt += "color:" + cfg.fHl + ";";
+    else if (!isAct && cfg.fCol) wSt += "color:" + cfg.fCol + ";";
+    if (ts) wSt += "text-shadow:" + ts + ";";
+    return '<span class="' + cls + '" style="' + wSt + '">' + txt + '</span>';
   }).join("");
 }
 
@@ -1463,8 +1797,91 @@ function pickVideoIdx(idx) {
   cfg.fileId = v.id; cfg.fileName = v.name; cfg.transcriptId = v.transcriptId || "";
   document.getElementById("btnTest").disabled = false;
   document.getElementById("btnFull").disabled = false;
+  const bar = document.getElementById("vidPickedBar");
+  bar.style.display = "block";
+  bar.textContent = "✓ Selected: " + v.name.slice(0, 34) + " — Tap Next below!";
   renderVideos();
-  toast("Selected: " + v.name.slice(0, 26));
+  toast("Selected! Tap Next →");
+}
+
+function renderCustomFonts() {
+  const box = document.getElementById("customFontsList");
+  if (!customFonts.length) { box.innerHTML = ""; return; }
+  box.innerHTML = customFonts.map((f, idx) => {
+    const sel = cfg.font === f.file ? "sel" : "";
+    const tag = f.storage === "github" ? "GH" : "GD";
+    const fam = loadedFontMap[f.file] ? ("'" + loadedFontMap[f.file] + "',sans-serif") : "inherit";
+    return '<div class="cfont-chip ' + sel + '" style="font-family:' + fam + '" onclick="pickCustomFontIdx(' + idx + ',this)">' +
+      '<span>🔤 ' + hEsc(f.label) + ' <small style="opacity:.6">(' + tag + ')</small></span>' +
+      '<span onclick="event.stopPropagation();delFontIdx(' + idx + ')">🗑️</span></div>';
+  }).join("");
+}
+
+function pickCustomFontIdx(idx, el) {
+  const f = customFonts[idx];
+  if (!f) return;
+  setFont(f.file, f.gdriveId || "", el);
+}
+
+async function delFontIdx(idx) {
+  const f = customFonts[idx];
+  if (!f) return;
+  const res = await apiPost("/api/delete_font", { file: f.file });
+  if (res.ok) {
+    customFonts = res.fonts || [];
+    if (cfg.font === f.file) setFont("auto", "", document.querySelector("#fontOpts .opt"));
+    renderCustomFonts();
+  }
+}
+
+async function uploadPhoneFont(inp) {
+  const file = inp.files && inp.files[0];
+  inp.value = "";
+  if (!file) return;
+  const low = file.name.toLowerCase();
+  if (!low.endsWith(".ttf") && !low.endsWith(".otf")) {
+    return toast("Pick a .ttf or .otf font file");
+  }
+  if (file.size > 4500000) return toast("Font must be under 4.5 MB");
+
+  const btn = document.getElementById("btnUpFont");
+  btn.disabled = true;
+  btn.textContent = "⏳ Uploading " + file.name + "...";
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    const chunk = 8192;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    const b64 = btoa(bin);
+    const res = await apiPost("/api/upload_font", { filename: file.name, b64 });
+    if (!res.ok) {
+      toast(res.error || "Upload failed");
+    } else {
+      customFonts = res.fonts || [];
+      const f = res.font;
+      const famName = "PhoneFont_" + Date.now();
+      try {
+        const ff = new FontFace(famName, buf);
+        await ff.load();
+        document.fonts.add(ff);
+        loadedFontMap[f.file] = famName;
+      } catch (e) {}
+      cfg.font = f.file;
+      cfg.fontId = f.gdriveId || "";
+      document.querySelectorAll("#fontOpts .opt").forEach(c => c.classList.remove("sel"));
+      renderCustomFonts();
+      renderPreview();
+      toast("Font ready: " + f.label);
+    }
+  } catch (err) {
+    toast("Font read failed");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "📤 Upload Font From Phone (.ttf / .otf)";
+  }
 }
 
 function renderPresets() {
@@ -1513,7 +1930,9 @@ function syncAllSelectors() {
   };
   syncGroup("arOpts", cfg.aspectRatio);
   syncGroup("revOpts", cfg.reveal);
+  syncGroup("vfxOpts", cfg.vfx || "none");
   syncGroup("crnOpts", cfg.corners);
+  syncGroup("bdrOpts", cfg.border || "none");
   syncGroup("grdOpts", cfg.grade);
   syncGroup("ftOpts", cfg.faceTracking);
   syncGroup("stOpts", cfg.visualStyle);
@@ -1522,8 +1941,21 @@ function syncAllSelectors() {
   syncGroup("cposOpts", cfg.capPos);
   syncGroup("cszOpts", cfg.capSize);
   syncGroup("ccaseOpts", cfg.capCase);
+  syncGroup("fboldOpts", cfg.fBold || "auto");
+  syncGroup("fitalOpts", cfg.fItal || "auto");
+  syncGroup("foutOpts", cfg.fOut !== undefined ? cfg.fOut : -1);
+  syncGroup("fshadOpts", cfg.fShad !== undefined ? cfg.fShad : -1);
+  syncGroup("fspOpts", cfg.fSp || 0);
+  syncGroup("fcolSw", cfg.fCol || "");
+  syncGroup("fhlSw", cfg.fHl || "");
+  syncGroup("foutColSw", cfg.fOutCol || "");
   syncGroup("hkOpts", cfg.hookMode);
   syncGroup("maxCOpts", cfg.maxC);
+  document.querySelectorAll("#fontOpts .opt").forEach(c => {
+    const oc = c.getAttribute("onclick") || "";
+    c.classList.toggle("sel", oc.includes("'" + (cfg.font || "auto") + "'"));
+  });
+  renderCustomFonts();
   document.getElementById("wmInp").value = cfg.wm || "";
   document.getElementById("focusInp").value = cfg.focus || "";
   document.getElementById("hkTxt").value = cfg.hookText || "";
@@ -1553,8 +1985,10 @@ async function launch(mode) {
   if (res.ok) {
     videos = res.videos || [];
     presets = res.presets || [];
+    customFonts = res.fonts || [];
     renderVideos();
     renderPresets();
+    renderCustomFonts();
   } else {
     document.getElementById("vidList").innerHTML = '<div style="font-size:12px;color:#f87171;padding:8px">' + hEsc(res.error || "Open from Telegram /start") + '</div>';
   }

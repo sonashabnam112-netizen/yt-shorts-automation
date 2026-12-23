@@ -31,7 +31,12 @@ PILLOW_STYLES = {
 }
 
 
-def _load_font(assets_dir: Optional[Path], names: tuple[str, ...], size: int) -> ImageFont.FreeTypeFont:
+def _load_font(
+    assets_dir: Optional[Path],
+    names: tuple[str, ...],
+    size: int,
+    font_bold: str = "auto",
+) -> ImageFont.FreeTypeFont:
     paths: list[Path] = []
     if assets_dir:
         for n in names:
@@ -44,6 +49,7 @@ def _load_font(assets_dir: Optional[Path], names: tuple[str, ...], size: int) ->
             Path("/System/Library/Fonts/Helvetica.ttc"),
         ]
     )
+    target_w = 400 if font_bold == "off" else 750
     for p in paths:
         if p.exists():
             try:
@@ -51,7 +57,7 @@ def _load_font(assets_dir: Optional[Path], names: tuple[str, ...], size: int) ->
                 try:
                     axes = ft.get_variation_axes()
                     if axes:
-                        vals = [750 if ax.get("tag") == b"wght" or ax.get("name") == b"Weight" else ax.get("default", 0) for ax in axes]
+                        vals = [target_w if ax.get("tag") == b"wght" or ax.get("name") == b"Weight" else ax.get("default", 0) for ax in axes]
                         ft.set_variation_by_axes(vals)
                 except Exception:
                     pass
@@ -102,6 +108,12 @@ def _render_ribbon_image(
     assets_dir: Optional[Path],
     cx_center: int,
     size_scale: float = 1.0,
+    custom_font_file: Optional[str] = None,
+    font_bold: str = "auto",
+    text_rgb: Optional[tuple[int, int, int]] = None,
+    hl_rgb: Optional[tuple[int, int, int]] = None,
+    outline_w: int = -1,
+    outline_rgb: Optional[tuple[int, int, int]] = None,
 ) -> Image.Image:
     """Render one transparent RGBA caption strip centered horizontally at cx_center."""
     img = Image.new("RGBA", (width, strip_h), (0, 0, 0, 0))
@@ -131,7 +143,10 @@ def _render_ribbon_image(
         font_names, base_px = ("Montserrat.ttf", "BebasNeue.ttf"), max(34, int(round(58 * sf)))
         disp = [t.upper() if style in ("bouncing_dot", "popline") else t for t in tokens]
 
-    font = _load_font(assets_dir, font_names, base_px)
+    if custom_font_file:
+        font_names = (custom_font_file,) + font_names
+
+    font = _load_font(assets_dir, font_names, base_px, font_bold=font_bold)
     space_w = max(12, int(round(18 * sf)))
     extra_pad_gap = int(round(36 * sf)) if style in ("chip_yellow", "sticker", "highlighter_box") else 0
     dims = [_text_size(draw, w_txt, font) for w_txt in disp]
@@ -139,10 +154,21 @@ def _render_ribbon_image(
     max_allowed_w = max(240, width - 96)
     if total_w > max_allowed_w:
         fit_px = max(22, int(base_px * (max_allowed_w / total_w)))
-        font = _load_font(assets_dir, font_names, fit_px)
+        font = _load_font(assets_dir, font_names, fit_px, font_bold=font_bold)
         dims = [_text_size(draw, w_txt, font) for w_txt in disp]
         total_w = sum(w for w, _ in dims) + (space_w + extra_pad_gap) * max(0, len(disp) - 1)
     max_h = max((h for _, h in dims), default=40)
+
+    stroke_w = max(0, int(round(outline_w * sf))) if outline_w >= 0 else 0
+    stroke_rgba = (*outline_rgb, 255) if outline_rgb else (0, 0, 0, 235)
+    t_rgba = (*text_rgb, 255) if text_rgb else None
+    h_rgba = (*hl_rgb, 255) if hl_rgb else None
+
+    def _dtxt(px: float, py: float, txt: str, fill_c: tuple[int, int, int, int]) -> None:
+        if stroke_w > 0:
+            draw.text((px, py), txt, font=font, fill=fill_c, anchor="mm", stroke_width=stroke_w, stroke_fill=stroke_rgba)
+        else:
+            draw.text((px, py), txt, font=font, fill=fill_c, anchor="mm")
 
     # Comic speech bubble or strip bands wrap around the whole phrase
     if style == "comic_bubble":
@@ -180,58 +206,58 @@ def _render_ribbon_image(
 
         if style == "marker_lavender":
             if is_act:
-                _draw_rotated_pill(img, w_cx, cy, tw + 2 * pad_x, th + 2 * pad_y, (184, 150, 255, 255), angle_deg=2.6, radius=6)
-                draw.text((w_cx, cy), w_txt, font=font, fill=(16, 16, 20, 255), anchor="mm")
+                _draw_rotated_pill(img, w_cx, cy, tw + 2 * pad_x, th + 2 * pad_y, h_rgba or (184, 150, 255, 255), angle_deg=2.6, radius=6)
+                _dtxt(w_cx, cy, w_txt, (16, 16, 20, 255))
             else:
                 draw.text((w_cx + 2, cy + 2), w_txt, font=font, fill=(0, 0, 0, 140), anchor="mm")
-                draw.text((w_cx, cy), w_txt, font=font, fill=(255, 255, 255, 255), anchor="mm")
+                _dtxt(w_cx, cy, w_txt, t_rgba or (255, 255, 255, 255))
 
         elif style == "glide_red":
             if is_act:
-                _draw_rotated_pill(img, w_cx, cy, tw + 2 * pad_x, th + 2 * pad_y, (235, 58, 46, 255), angle_deg=0.0, radius=14)
+                _draw_rotated_pill(img, w_cx, cy, tw + 2 * pad_x, th + 2 * pad_y, h_rgba or (235, 58, 46, 255), angle_deg=0.0, radius=14)
             else:
                 draw.text((w_cx + 2, cy + 2), w_txt, font=font, fill=(0, 0, 0, 175), anchor="mm")
-            draw.text((w_cx, cy), w_txt, font=font, fill=(255, 255, 255, 255), anchor="mm")
+            _dtxt(w_cx, cy, w_txt, t_rgba or (255, 255, 255, 255))
 
         elif style == "chip_yellow":
-            bg_c = (253, 224, 71, 255) if is_act else (255, 255, 255, 255)
+            bg_c = (h_rgba or (253, 224, 71, 255)) if is_act else (255, 255, 255, 255)
             _draw_rotated_pill(img, w_cx, cy, tw + 2 * pad_x, th + 2 * pad_y, bg_c, angle_deg=0.0, radius=16)
-            draw.text((w_cx, cy), w_txt, font=font, fill=(18, 18, 22, 255), anchor="mm")
+            _dtxt(w_cx, cy, w_txt, (18, 18, 22, 255))
 
         elif style == "sticker":
             ang = 2.4 if idx_w % 2 == 0 else -2.2
             _draw_rotated_pill(img, w_cx + 3, cy + 4, tw + 2 * pad_x, th + 2 * pad_y, (0, 0, 0, 95), angle_deg=ang, radius=10)
             _draw_rotated_pill(img, w_cx, cy, tw + 2 * pad_x, th + 2 * pad_y, (255, 255, 255, 255), angle_deg=ang, radius=10)
-            col = (249, 115, 22, 255) if is_act else (20, 20, 24, 255)
-            draw.text((w_cx, cy), w_txt, font=font, fill=col, anchor="mm")
+            col = (h_rgba or (249, 115, 22, 255)) if is_act else (20, 20, 24, 255)
+            _dtxt(w_cx, cy, w_txt, col)
 
         elif style == "comic_bubble":
-            col = (225, 38, 38, 255) if is_act else (18, 18, 22, 255)
-            draw.text((w_cx, cy - 2), w_txt, font=font, fill=col, anchor="mm")
+            col = (h_rgba or (225, 38, 38, 255)) if is_act else (18, 18, 22, 255)
+            _dtxt(w_cx, cy - 2, w_txt, col)
 
         elif style == "bouncing_dot":
             draw.text((w_cx + 2, cy + 8), w_txt, font=font, fill=(0, 0, 0, 175), anchor="mm")
-            draw.text((w_cx, cy + 6), w_txt, font=font, fill=(255, 255, 255, 255), anchor="mm")
+            _dtxt(w_cx, cy + 6, w_txt, t_rgba or (255, 255, 255, 255))
             if is_act:
                 dot_r = max(8, int(round(11 * sf)))
                 dot_y = cy - th // 2 - int(round(14 * sf))
-                draw.ellipse([w_cx - dot_r, dot_y - dot_r, w_cx + dot_r, dot_y + dot_r], fill=(250, 204, 21, 255), outline=(120, 80, 0, 200), width=2)
+                draw.ellipse([w_cx - dot_r, dot_y - dot_r, w_cx + dot_r, dot_y + dot_r], fill=h_rgba or (250, 204, 21, 255), outline=(120, 80, 0, 200), width=2)
 
         elif style == "doodle_spark":
-            col = (250, 204, 21, 255) if is_act else (255, 255, 255, 255)
+            col = (h_rgba or (250, 204, 21, 255)) if is_act else (t_rgba or (255, 255, 255, 255))
             draw.text((w_cx + 2, cy + 2), w_txt, font=font, fill=(0, 0, 0, 170), anchor="mm")
-            draw.text((w_cx, cy), w_txt, font=font, fill=col, anchor="mm")
+            _dtxt(w_cx, cy, w_txt, col)
             if is_act:
                 sx, sy = cursor_x + tw + 4, cy - th // 2
                 for deg in (-65, -35, -5, 25):
                     rad = math.radians(deg)
                     p0 = (sx + math.cos(rad) * 6, sy + math.sin(rad) * 6)
                     p1 = (sx + math.cos(rad) * 20, sy + math.sin(rad) * 20)
-                    draw.line([p0, p1], fill=(250, 204, 21, 255), width=max(3, int(round(4 * sf))))
+                    draw.line([p0, p1], fill=h_rgba or (250, 204, 21, 255), width=max(3, int(round(4 * sf))))
 
         elif style == "handwritten_wave":
             draw.text((w_cx + 2, cy - 2), w_txt, font=font, fill=(0, 0, 0, 165), anchor="mm")
-            draw.text((w_cx, cy - 4), w_txt, font=font, fill=(255, 255, 255, 255), anchor="mm")
+            _dtxt(w_cx, cy - 4, w_txt, t_rgba or (255, 255, 255, 255))
             if is_act:
                 uy = cy + th // 2 + 6
                 wave_pts = [
@@ -239,36 +265,36 @@ def _render_ribbon_image(
                     for wx in range(int(cursor_x), int(cursor_x + tw), 3)
                 ]
                 if len(wave_pts) >= 2:
-                    draw.line(wave_pts, fill=(250, 204, 21, 255), width=max(4, int(round(5 * sf))))
+                    draw.line(wave_pts, fill=h_rgba or (250, 204, 21, 255), width=max(4, int(round(5 * sf))))
 
         elif style == "popline":
             draw.text((w_cx + 2, cy - 2), w_txt, font=font, fill=(0, 0, 0, 175), anchor="mm")
-            draw.text((w_cx, cy - 4), w_txt, font=font, fill=(255, 255, 255, 255), anchor="mm")
+            _dtxt(w_cx, cy - 4, w_txt, t_rgba or (255, 255, 255, 255))
             if is_act:
                 uy = cy + th // 2 + 4
-                draw.rounded_rectangle([cursor_x - 4, uy, cursor_x + tw + 4, uy + max(6, int(round(8 * sf)))], radius=4, fill=(168, 85, 247, 255))
+                draw.rounded_rectangle([cursor_x - 4, uy, cursor_x + tw + 4, uy + max(6, int(round(8 * sf)))], radius=4, fill=h_rgba or (168, 85, 247, 255))
 
         elif style == "typewriter":
             draw.text((w_cx + 2, cy + 2), w_txt, font=font, fill=(0, 0, 0, 180), anchor="mm")
-            draw.text((w_cx, cy), w_txt, font=font, fill=(255, 255, 255, 255), anchor="mm")
+            _dtxt(w_cx, cy, w_txt, t_rgba or (255, 255, 255, 255))
             if is_act:
                 cx_cur = cursor_x + tw + 8
                 ch = max(24, int(round(th * 1.15)))
-                draw.rectangle([cx_cur, cy - ch // 2, cx_cur + max(10, int(round(14 * sf))), cy + ch // 2], fill=(250, 204, 21, 255))
+                draw.rectangle([cx_cur, cy - ch // 2, cx_cur + max(10, int(round(14 * sf))), cy + ch // 2], fill=h_rgba or (250, 204, 21, 255))
 
         elif style == "highlighter_box":
-            pill_col = (59, 130, 246, 255) if is_act else (236, 72, 153, 255)
+            pill_col = (h_rgba or (59, 130, 246, 255)) if is_act else (236, 72, 153, 255)
             _draw_rotated_pill(img, w_cx, cy, tw + 2 * pad_x + 4, th + 2 * pad_y + 4, pill_col, angle_deg=0.0, radius=14)
-            draw.text((w_cx, cy), w_txt, font=font, fill=(255, 255, 255, 255), anchor="mm")
+            _dtxt(w_cx, cy, w_txt, t_rgba or (255, 255, 255, 255))
 
         elif style == "deep_diver":
-            ink = (18, 18, 22, 255) if idx_w <= active_idx else (150, 150, 158, 255)
-            draw.text((w_cx, cy), w_txt, font=font, fill=ink, anchor="mm")
+            ink = (h_rgba or (18, 18, 22, 255)) if idx_w <= active_idx else (150, 150, 158, 255)
+            _dtxt(w_cx, cy, w_txt, ink)
 
         elif style == "backdrop":
-            ink = (253, 224, 48, 255) if is_act else (238, 210, 56, 235)
+            ink = (h_rgba or (253, 224, 48, 255)) if is_act else (t_rgba or (238, 210, 56, 235))
             draw.text((w_cx + 2, cy + 2), w_txt, font=font, fill=(0, 0, 0, 210), anchor="mm")
-            draw.text((w_cx, cy), w_txt, font=font, fill=ink, anchor="mm")
+            _dtxt(w_cx, cy, w_txt, ink)
 
         cursor_x += tw + space_w + extra_pad_gap
 
@@ -295,6 +321,12 @@ def render_pillow_caption_overlay(
     max_end_sec: Optional[float] = None,
     assets_dir: Optional[Path] = None,
     size_scale: float = 1.0,
+    custom_font_file: Optional[str] = None,
+    font_bold: str = "auto",
+    text_rgb: Optional[tuple[int, int, int]] = None,
+    hl_rgb: Optional[tuple[int, int, int]] = None,
+    outline_w: int = -1,
+    outline_rgb: Optional[tuple[int, int, int]] = None,
 ) -> Path:
     """Composite crisp Pillow RGBA caption ribbons smoothly onto video slices while preserving audio."""
     if not words and not segments:
@@ -312,7 +344,11 @@ def render_pillow_caption_overlay(
             yc = pos_y_for_time(t_mid) if pos_y_for_time else cy_default
             y0 = max(0, min(height - strip_h, int(round(yc - strip_h // 2))))
             toks = [t.word for t in group]
-            rgba_pil = _render_ribbon_image(width, strip_h, toks, active_idx, style, assets_dir, cx_center, size_scale=size_scale)
+            rgba_pil = _render_ribbon_image(
+                width, strip_h, toks, active_idx, style, assets_dir, cx_center,
+                size_scale=size_scale, custom_font_file=custom_font_file, font_bold=font_bold,
+                text_rgb=text_rgb, hl_rgb=hl_rgb, outline_w=outline_w, outline_rgb=outline_rgb,
+            )
             arr = np.array(rgba_pil, dtype=np.uint8)
             bgr = arr[:, :, [2, 1, 0]].astype(np.uint16)
             a_u16 = arr[:, :, 3:4].astype(np.uint16)
@@ -329,7 +365,11 @@ def render_pillow_caption_overlay(
             toks = seg.text.strip().split()[:4]
             if not toks:
                 continue
-            rgba_pil = _render_ribbon_image(width, strip_h, toks, len(toks) - 1, style, assets_dir, cx_center, size_scale=size_scale)
+            rgba_pil = _render_ribbon_image(
+                width, strip_h, toks, len(toks) - 1, style, assets_dir, cx_center,
+                size_scale=size_scale, custom_font_file=custom_font_file, font_bold=font_bold,
+                text_rgb=text_rgb, hl_rgb=hl_rgb, outline_w=outline_w, outline_rgb=outline_rgb,
+            )
             arr = np.array(rgba_pil, dtype=np.uint8)
             bgr = arr[:, :, [2, 1, 0]].astype(np.uint16)
             a_u16 = arr[:, :, 3:4].astype(np.uint16)
