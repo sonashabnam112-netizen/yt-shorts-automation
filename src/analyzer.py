@@ -30,6 +30,7 @@ class ViralClip:
     hashtags: list[str]
     power_words: list[str] = field(default_factory=list)
     callout_pairs: list[str] = field(default_factory=list)
+    punchline_quote: str = ""
     filename: str = ""
 
     @property
@@ -180,13 +181,18 @@ TASK:
 Find up to {max_clips} of the MOST viral, completely self-contained clips from this section.
 If there are fewer than {max_clips} genuinely strong clips, return FEWER (even 0 if weak)—never include filler or confusing fragments.
 
-STRICT CLIP QUALITY & STANDALONE MEANING RULES:
+STRICT VIRAL RETENTION, OPEN-LOOP & PAYOFF RULES:
 1. Every clip MUST be between {min_clip_sec} and {max_clip_sec} seconds long.
-2. COMPLETE 3-PART ARC: Every clip MUST contain (a) Clear Hook/Question or Subject Setup -> (b) Full Explanation/Story -> (c) Clear Conclusion, Takeaway, or Punchline. NEVER cut off mid-thought or mid-story.
-3. NO MISSING CONTEXT / NO VAGUE PRONOUNS: Never start a clip with "Because of that...", "And he told me...", "Yeah so this happens..." unless the subject/question is explicitly stated inside the clip! Include the interviewer's short setup question if needed so a cold viewer immediately understands WHAT and WHO they are talking about.
-4. CLEAN ENDING: End cleanly on a complete final sentence/takeaway BEFORE the speakers move to a new topic or ask an unrelated follow-up question.
+2. FIRST 2 SECONDS HOOK + OPEN LOOP:
+   - Never begin mid-sentence or with vague pronouns ("Because of that...", "Hai to us...", "And then...", "Yeah so...").
+   - Start immediately on a crystal-clear topic, bold question, or shocking claim so a viewer understands WHAT this video is about in under 2 seconds!
+   - CREATE AN OPEN LOOP at the start: raise an intriguing question or stakes, and NEVER spoil or reveal the final answer in the first half/middle of the clip.
+3. STRONG PAYOFF + SEAMLESS LOOP ENDING:
+   - The final 15-20% MUST deliver the exact payoff / answer / punchline promised by the opening hook.
+   - End tightly on that high-impact final sentence (no rambling outro, no "yaar", no weak trailing pause) — ideally with a rhythmic final line that loops smoothly back into the first line when replayed.
+4. PUNCHLINE BEAT: Identify the exact 4-8 spoken words where the final climax/punchline answer starts in `punchline_quote` so the editor can insert a dramatic 0.5s pause right before it!
 5. Do NOT pick overlapping time ranges.
-6. Only include clips scoring >= 7.5 out of 10 on standalone clarity + viral retention.
+6. Only include clips scoring >= 7.5 out of 10 on standalone clarity, open-loop curiosity + payoff strength.
 7. {lang_hint}{focus_line}
 
 Return ONLY valid JSON matching this exact schema:
@@ -196,8 +202,9 @@ Return ONLY valid JSON matching this exact schema:
       "start_sec": 124.5,
       "end_sec": 176.0,
       "score": 9.2,
-      "self_contained_reason": "1 short sentence explaining the clear topic, hook, and complete payoff inside this clip",
-      "hook_overlay": "4 to 6 complete punchy words for top hook (never end on prepositions like at/to/in)",
+      "self_contained_reason": "1 short sentence explaining the open-loop hook, curiosity build, and closing payoff",
+      "hook_overlay": "4 to 6 complete punchy question/hook words (never end on prepositions like at/to/in)",
+      "punchline_quote": "exact 4 to 8 words from transcript where final answer/punchline begins",
       "power_words": ["limit", "obstacles", "mindset", "discipline"],
       "callout_pairs": ["NO EXCUSES", "6 MONTHS", "LOCK IN"],
       "title": "Catchy Shorts/Reels title (max 70 chars)",
@@ -462,6 +469,7 @@ def find_viral_clips(
         tags = [t if t.startswith("#") else f"#{t}" for t in tags]
         p_words = [str(w).strip().lower() for w in item.get("power_words", []) if str(w).strip()]
         callouts = [str(c).strip().upper() for c in item.get("callout_pairs", []) if str(c).strip()]
+        punch_q = str(item.get("punchline_quote", "")).strip()
 
         validated.append(
             ViralClip(
@@ -475,6 +483,7 @@ def find_viral_clips(
                 hashtags=tags,
                 power_words=p_words,
                 callout_pairs=callouts,
+                punchline_quote=punch_q,
             )
         )
 

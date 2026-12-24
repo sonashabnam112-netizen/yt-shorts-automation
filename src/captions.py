@@ -173,12 +173,12 @@ def generate_ass_subtitles(
     bold_flag = -1 if preset.bold_base else 0
     italic_flag = -1 if font_italic == "on" else 0
     cap_font_family = font_override or preset.font_name
-    clean_doc_size = max(36, int(round(cap_font_size * 1.06)))
+    clean_doc_size = max(40, int(round(cap_font_size * 1.08)))
     is_dark_caption_ink = preset.primary_color_ass in ("&H00161414&", "&H001A1816&", "&H00271811&")
     clean_doc_prim = preset.primary_color_ass if (is_dark_caption_ink or custom_colors) else "&H00FFFFFF&"
-    clean_doc_out_col = preset.outline_color_ass if custom_colors else ("&H00FFFFFF&" if is_dark_caption_ink else "&H55000000&")
-    clean_doc_bord = str(preset.outline_width) if preset.outline_width != 3 else ("0" if is_dark_caption_ink else "2.5")
-    clean_doc_shad = str(preset.shadow_depth) if preset.shadow_depth >= 0 else ("0" if is_dark_caption_ink else "2")
+    clean_doc_out_col = preset.outline_color_ass if custom_colors else ("&H00FFFFFF&" if is_dark_caption_ink else "&H96000000&")
+    clean_doc_bord = str(preset.outline_width) if preset.outline_width not in (3, 4) else ("0" if is_dark_caption_ink else "3.5")
+    clean_doc_shad = str(max(3, preset.shadow_depth)) if not is_dark_caption_ink else str(max(0, preset.shadow_depth))
     clean_doc_font = font_override or "Noto Sans"
     back_colour = "&H00000000&" if preset.outline_width == 0 and preset.shadow_depth == 0 else "&H80000000&"
 
@@ -294,10 +294,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         return out_ass_path
 
     if words:
-        grp_size = max(1, preset.words_per_caption_group)
-        if caption_style in ("red_script", "gold_italic", "gold_tier"):
-            grp_size = 3
-        elif caption_style == "clean_doc":
+        grp_size = min(3, max(1, preset.words_per_caption_group))
+        if caption_style in ("red_script", "gold_italic", "gold_tier", "clean_doc"):
             grp_size = 3
 
         is_dark_ink = preset.primary_color_ass in ("&H00161414&", "&H001A1816&", "&H00271811&")
@@ -558,9 +556,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 events.append(f"Dialogue: 1,{_ass_time(w_start)},{_ass_time(w_end)},Caption,,0,0,0,,{{\\fn{font_override or 'Bebas Neue'}\\b1\\an5\\pos({x},{y})\\fs{pm_fs}\\3c{preset.outline_color_ass}\\bord{max(2, preset.outline_width)}\\shad2}}{row}")
 
         elif caption_style == "crossline":
-            cl_fs = max(30, int(round(cap_font_size * 0.78)))
+            cl_fs = max(32, int(round(cap_font_size * 0.82)))
             shift_px = max(36, int(round(width * 0.08)))
-            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 4, hold_cap, cap_end_cutoff):
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap, cap_end_cutoff):
                 x, y = _xy((w_start + w_end) / 2.0)
                 mid = max(1, len(group) // 2)
                 top_toks, bot_toks = group[:mid], group[mid:]
@@ -581,7 +579,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         elif caption_style == "youshaei":
             mint_ass = "&H00D4F545&"
-            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 4, hold_cap, cap_end_cutoff):
+            for _, group, active_idx, w_start, w_end in _iter_word_events(words, 3, hold_cap, cap_end_cutoff):
                 x, y = _xy((w_start + w_end) / 2.0)
                 row = " ".join(
                     f"{{\\alpha&H00&\\c{mint_ass}\\b1}}{_esc_ass(t.word.upper())}"

@@ -510,13 +510,13 @@ def render_tracked_crop(
                     anchor_y=0.45,
                 )
                 return np.vstack([top, bottom])
-            return _crop_box_around(frame, st["cx"], st["cy"], target_w, target_h, anchor_y=0.38)
+            return _crop_box_around(frame, st["cx"], st["cy"], target_w, target_h, anchor_y=0.34)
         cx, cy, blo, bhi = (
             single_tracks[idx]
             if idx < len(single_tracks)
-            else (single_tracks[-1] if single_tracks else (0.5, 0.44, 0.0, 1.0))
+            else (single_tracks[-1] if single_tracks else (0.5, 0.38, 0.0, 1.0))
         )
-        return _crop_box_around(frame, cx, cy, target_w, target_h, x_bounds=(blo, bhi), anchor_y=0.38)
+        return _crop_box_around(frame, cx, cy, target_w, target_h, x_bounds=(blo, bhi), anchor_y=0.34)
 
     return _pipe_frames_to_ffmpeg(input_clip, output_clip, target_w, target_h, fps, _build)
 
@@ -2024,6 +2024,9 @@ def apply_universal_frame_effects(
     color_grade: str = "natural",
     vfx: str = "none",
     border: str = "none",
+    pattern_interrupt: bool = True,
+    clean_logos: str = "smart_zoom",
+    no_black_intro: bool = True,
 ) -> Path:
     """
     Universal post-reframe filter applicable to ANY aspect ratio and layout style:
@@ -2032,13 +2035,21 @@ def apply_universal_frame_effects(
     - reveal: 'none', 'shutter', 'slide', 'zoom_in', 'blur_in', 'iris' ('fade' runs in FFmpeg)
     - vfx: 'none', 'vignette', 'grain', 'cinema_fx', 'ken_burns', 'beat_flash', 'scanlines'
     - border: 'none', 'white', 'gold', 'neon'
+    - pattern_interrupt: subtle zoom jump-cuts every 2.5s anchored at eyes (y=0.34)
+    - clean_logos: 'off', 'smart_zoom', or 'blur_zones' (corner sponsor logos & bottom promo banners)
+    - no_black_intro: guarantees Frame 0 is brightly visible (remaps black-cover reveals to zoom_in)
     """
+    if no_black_intro and reveal in ("shutter", "fade", "iris"):
+        reveal = "zoom_in"
+
     need_python_pass = (
         (color_grade != "natural")
         or (corner_radius > 0)
         or (reveal not in ("none", "fade"))
         or (vfx != "none")
         or (border != "none")
+        or pattern_interrupt
+        or (clean_logos == "blur_zones")
     )
     if not need_python_pass:
         return input_clip
@@ -2092,18 +2103,50 @@ def apply_universal_frame_effects(
     iris_frames = max(1, int(round(fps * 0.55)))
     flash_frames = max(1, int(round(fps * 0.22)))
 
-    def _zoom_frame(img_bgr: np.ndarray, factor: float) -> np.ndarray:
+    pi_scales = (1.00, 1.075, 1.03, 1.095, 1.015, 1.065)
+    pi_period_frames = max(12, int(round(fps * 2.5)))
+    pi_ease_frames = max(3, int(round(fps * 0.16)))
+
+    def _zoom_frame(img_bgr: np.ndarray, factor: float, focus_y: float = 0.34) -> np.ndarray:
         if factor <= 1.001:
             return img_bgr
         cw = max(16, int(round(target_w / factor)))
         ch = max(16, int(round(target_h / factor)))
         x0 = (target_w - cw) // 2
-        y0 = (target_h - ch) // 2
+        y0 = max(0, min(target_h - ch, int(round(target_h * focus_y - ch * focus_y))))
         return cv2.resize(img_bgr[y0 : y0 + ch, x0 : x0 + cw], (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+    def _blur_logo_zones(img_bgr: np.ndarray) -> np.ndarray:
+        out_z = img_bgr.copy()
+        # Top-left & top-right corner sponsor logo patches + bottom promo banner bar
+        zones = [
+            (0, 0, int(target_w * 0.24), int(target_h * 0.10)),
+            (int(target_w * 0.72), 0, target_w, int(target_h * 0.10)),
+            (int(target_w * 0.08), int(target_h * 0.89), int(target_w * 0.92), target_h),
+        ]
+        k = max(15, int(round(27 * sf)) | 1)
+        for zx1, zy1, zx2, zy2 in zones:
+            if zx2 - zx1 >= 8 and zy2 - zy1 >= 8:
+                out_z[zy1:zy2, zx1:zx2] = cv2.GaussianBlur(out_z[zy1:zy2, zx1:zx2], (k, k), 0)
+        return out_z
 
     def _build(frame: np.ndarray, idx: int) -> np.ndarray:
         out = frame
+        if clean_logos == "blur_zones":
+            out = _blur_logo_zones(out)
+
         z_scale = 1.0
+        if pattern_interrupt and idx >= zoom_frames:
+            seg = idx // pi_period_frames
+            in_seg = idx % pi_period_frames
+            prev_z = pi_scales[(seg - 1) % len(pi_scales)] if seg > 0 else 1.0
+            cur_z = pi_scales[seg % len(pi_scales)]
+            if in_seg < pi_ease_frames and seg > 0:
+                p = in_seg / float(pi_ease_frames)
+                u = p * p * (3.0 - 2.0 * p)
+                z_scale *= prev_z + (cur_z - prev_z) * u
+            else:
+                z_scale *= cur_z
         if vfx == "ken_burns" and total_frames > 1:
             t_prog = min(1.0, idx / float(total_frames - 1))
             z_scale *= 1.0 + 0.09 * t_prog
@@ -2112,7 +2155,7 @@ def apply_universal_frame_effects(
             u = 1.0 - (1.0 - prog) ** 3
             z_scale *= 1.24 - 0.24 * u
         if z_scale > 1.002:
-            out = _zoom_frame(out, z_scale)
+            out = _zoom_frame(out, z_scale, focus_y=0.34)
 
         if reveal == "blur_in" and idx < blur_frames:
             prog = idx / float(max(1, blur_frames - 1))

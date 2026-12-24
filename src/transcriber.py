@@ -469,6 +469,189 @@ def get_clip_caption_words(
     return [], sliced_segs
 
 
+_PURE_HESITATION_FILLERS = {
+    "uh", "um", "umm", "uhh", "uhhh", "ah", "ahh", "ahhh",
+    "er", "erm", "hmm", "hm", "mm", "mhm", "huh",
+}
+
+
+def _norm_tok(w: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9']", "", w).lower()
+
+
+def _is_removable_filler(words: list[WordTimestamp], idx: int) -> bool:
+    raw = words[idx].word.strip()
+    tok = _norm_tok(raw)
+    if not tok:
+        return False
+    if tok in _PURE_HESITATION_FILLERS:
+        return True
+    prev_gap = (words[idx].start - words[idx - 1].end) if idx > 0 else 1.0
+    next_gap = (words[idx + 1].start - words[idx].end) if (idx + 1 < len(words)) else 1.0
+    # Stutter duplicate ("ko ko ko", "itap itap") within 0.55s
+    if idx > 0 and tok == _norm_tok(words[idx - 1].word) and prev_gap <= 0.55:
+        return True
+    # Isolated verbal-tic "yeah" or hesitant ", like," surrounded by pauses
+    if tok == "yeah" and (prev_gap >= 0.14 or next_gap >= 0.14 or raw.endswith((",", "."))):
+        return True
+    if tok == "like" and ((prev_gap >= 0.16 and next_gap >= 0.16) or raw.endswith(",")):
+        return True
+    return False
+
+
+def build_smart_retimed_timeline(
+    words: list[WordTimestamp],
+    segments: list[TranscriptSegment],
+    clip_duration: float,
+    punchline_quote: str = "",
+    trim_silences: bool = True,
+    remove_fillers: bool = True,
+    punchline_pause: bool = True,
+) -> tuple[list[WordTimestamp], list[TranscriptSegment], list[dict]]:
+    """
+    Build frame-accurate timeline ops to:
+    1) Remove hesitation fillers (uh, ah, like, yeah, stutters) from both captions and audio.
+    2) Cut silent gaps > 0.25s down to a crisp ~0.09s breath.
+    3) Insert a 0.45s dramatic beat pause right before the closing punchline.
+    Returns (retimed_words, retimed_segments, timeline_ops).
+    """
+    if not words or clip_duration <= 1.0:
+        return words, segments, []
+
+    sorted_w = sorted(words, key=lambda x: (x.start, x.end))
+    kept_words: list[WordTimestamp] = []
+    cut_intervals: list[tuple[float, float]] = []
+
+    for i, w in enumerate(sorted_w):
+        if remove_fillers and _is_removable_filler(sorted_w, i):
+            cs = max(0.0, w.start + 0.015)
+            ce = min(clip_duration, w.end - 0.015)
+            if ce - cs >= 0.06:
+                cut_intervals.append((cs, ce))
+            continue
+        kept_words.append(w)
+
+    if not kept_words:
+        return words, segments, []
+
+    if trim_silences:
+        # Trim dead lead-in before first spoken word
+        if kept_words[0].start > 0.14:
+            cut_intervals.append((0.0, kept_words[0].start - 0.06))
+        # Cut silent gaps > 0.25s between kept words down to 0.09s
+        for i in range(len(kept_words) - 1):
+            gap = kept_words[i + 1].start - kept_words[i].end
+            if gap > 0.25:
+                c0 = kept_words[i].end + 0.045
+                c1 = kept_words[i + 1].start - 0.045
+                if c1 - c0 >= 0.08:
+                    cut_intervals.append((c0, c1))
+        # Tight loopable ending: trim long dead tail after final word
+        if clip_duration - kept_words[-1].end > 0.28:
+            cut_intervals.append((kept_words[-1].end + 0.14, clip_duration))
+
+    # Locate punchline start in the closing half of kept_words
+    punch_src_t: Optional[float] = None
+    if punchline_pause and punchline_quote.strip():
+        q_toks = [_norm_tok(t) for t in punchline_quote.split() if len(_norm_tok(t)) >= 2]
+        if q_toks:
+            min_idx = max(1, int(len(kept_words) * 0.48))
+            best_score, best_idx = 0, -1
+            win = max(2, len(q_toks))
+            for idx_k in range(min_idx, len(kept_words)):
+                slice_toks = {_norm_tok(x.word) for x in kept_words[idx_k : min(len(kept_words), idx_k + win + 2)]}
+                sc = sum(1 for qt in q_toks if qt in slice_toks)
+                if sc > best_score and _norm_tok(kept_words[idx_k].word) in q_toks:
+                    best_score = sc
+                    best_idx = idx_k
+            if best_idx >= 0 and best_score >= min(2, len(q_toks)):
+                punch_src_t = max(0.05, kept_words[best_idx].start - 0.02)
+
+    # Merge cut intervals and keep at most 26 cuts (drop smallest cuts first for fast FFmpeg concat)
+    cut_intervals.sort()
+    merged_cuts: list[tuple[float, float]] = []
+    for cs, ce in cut_intervals:
+        if ce <= cs:
+            continue
+        if merged_cuts and cs <= merged_cuts[-1][1] + 0.03:
+            merged_cuts[-1] = (merged_cuts[-1][0], max(merged_cuts[-1][1], ce))
+        else:
+            merged_cuts.append((cs, ce))
+    if len(merged_cuts) > 26:
+        merged_cuts.sort(key=lambda x: x[1] - x[0], reverse=True)
+        merged_cuts = sorted(merged_cuts[:26])
+
+    # Build keep intervals as complement of merged_cuts inside [0, clip_duration]
+    keep_pieces: list[tuple[float, float]] = []
+    cursor = 0.0
+    for cs, ce in merged_cuts:
+        if cs > cursor + 0.05:
+            keep_pieces.append((cursor, cs))
+        cursor = max(cursor, ce)
+    if clip_duration > cursor + 0.05:
+        keep_pieces.append((cursor, clip_duration))
+
+    if not keep_pieces:
+        return kept_words, segments, []
+
+    ops: list[dict] = []
+    pause_dur = 0.45
+    pause_inserted = False
+    for ka, kb in keep_pieces:
+        if punch_src_t is not None and not pause_inserted and ka + 0.08 < punch_src_t < kb - 0.08:
+            ops.append({"type": "keep", "src_start": ka, "src_end": punch_src_t})
+            ops.append({"type": "pause", "at_src": punch_src_t, "duration": pause_dur})
+            ops.append({"type": "keep", "src_start": punch_src_t, "src_end": kb})
+            pause_inserted = True
+        else:
+            if punch_src_t is not None and not pause_inserted and abs(ka - punch_src_t) <= 0.12 and ops:
+                ops.append({"type": "pause", "at_src": ka, "duration": pause_dur})
+                pause_inserted = True
+            ops.append({"type": "keep", "src_start": ka, "src_end": kb})
+
+    if not merged_cuts and not pause_inserted:
+        return kept_words, segments, []
+
+    # Assign cumulative destination start times
+    dst_cursor = 0.0
+    for op in ops:
+        op["dst_start"] = dst_cursor
+        if op["type"] == "keep":
+            dst_cursor += op["src_end"] - op["src_start"]
+        else:
+            dst_cursor += op["duration"]
+        op["dst_end"] = dst_cursor
+
+    def _remap(src_t: float, prefer_after_pause: bool = True) -> float:
+        keep_ops = [o for o in ops if o["type"] == "keep"]
+        for k_i, o in enumerate(keep_ops):
+            if src_t < o["src_start"]:
+                return o["dst_start"]
+            if o["src_start"] <= src_t <= o["src_end"]:
+                # Check if src_t sits on boundary split by a pause
+                if (not prefer_after_pause) and abs(src_t - o["src_end"]) < 1e-4:
+                    return o["dst_end"]
+                return o["dst_start"] + (src_t - o["src_start"])
+        return keep_ops[-1]["dst_end"] if keep_ops else src_t
+
+    retimed_words: list[WordTimestamp] = []
+    for w in kept_words:
+        ns = _remap(w.start, prefer_after_pause=True)
+        ne = _remap(w.end, prefer_after_pause=False)
+        if ne <= ns + 0.02:
+            ne = ns + max(0.08, min(0.45, w.end - w.start))
+        retimed_words.append(WordTimestamp(word=w.word, start=ns, end=ne))
+
+    retimed_segs: list[TranscriptSegment] = []
+    for seg in segments:
+        ns = _remap(seg.start, prefer_after_pause=True)
+        ne = _remap(seg.end, prefer_after_pause=False)
+        if ne > ns + 0.05:
+            retimed_segs.append(TranscriptSegment(start=ns, end=ne, text=seg.text, words=retimed_words))
+
+    return retimed_words, retimed_segs, ops
+
+
 def _has_hindi_or_urdu(text: str) -> bool:
     for ch in text:
         code = ord(ch)

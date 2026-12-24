@@ -159,14 +159,18 @@ def _render_ribbon_image(
         total_w = sum(w for w, _ in dims) + (space_w + extra_pad_gap) * max(0, len(disp) - 1)
     max_h = max((h for _, h in dims), default=40)
 
-    stroke_w = max(0, int(round(outline_w * sf))) if outline_w >= 0 else 0
-    stroke_rgba = (*outline_rgb, 255) if outline_rgb else (0, 0, 0, 235)
+    stroke_w = max(0, int(round(outline_w * sf))) if outline_w >= 0 else max(2, int(round(3.0 * sf)))
+    stroke_rgba = (*outline_rgb, 255) if outline_rgb else (0, 0, 0, 220)
     t_rgba = (*text_rgb, 255) if text_rgb else None
     h_rgba = (*hl_rgb, 255) if hl_rgb else None
 
     def _dtxt(px: float, py: float, txt: str, fill_c: tuple[int, int, int, int]) -> None:
-        if stroke_w > 0:
-            draw.text((px, py), txt, font=font, fill=fill_c, anchor="mm", stroke_width=stroke_w, stroke_fill=stroke_rgba)
+        is_dark_ink = (fill_c[0] + fill_c[1] + fill_c[2]) < 180
+        use_sw = 0 if (is_dark_ink and outline_w < 0) else stroke_w
+        if not is_dark_ink:
+            draw.text((px + max(2, int(round(3 * sf))), py + max(3, int(round(4 * sf)))), txt, font=font, fill=(0, 0, 0, 175), anchor="mm")
+        if use_sw > 0:
+            draw.text((px, py), txt, font=font, fill=fill_c, anchor="mm", stroke_width=use_sw, stroke_fill=stroke_rgba)
         else:
             draw.text((px, py), txt, font=font, fill=fill_c, anchor="mm")
 

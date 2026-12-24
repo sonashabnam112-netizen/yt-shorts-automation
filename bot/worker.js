@@ -441,6 +441,12 @@ async function handleApi(request, env, path) {
         bgm_vol: Number(cfg.bgmVol !== undefined ? cfg.bgmVol : 14) / 100.0,
         bgm_duck: cfg.bgmDuck !== false,
         bgm_ids: Array.isArray(cfg.bgmIds) ? cfg.bgmIds : [],
+        no_black: cfg.noBlack !== false,
+        fillers: cfg.fillers !== false,
+        trim_sil: cfg.trimSil !== false,
+        punch_pause: cfg.punchPause !== false,
+        pat_int: cfg.patInt !== false,
+        logos: cfg.logos || "smart_zoom",
         min_s: Number(cfg.minS || 25),
         max_s: Number(cfg.maxS || 70),
         max_c: runMode === "test" ? 1 : Number(cfg.maxC || 0),
@@ -484,6 +490,8 @@ async function handleApi(request, env, path) {
         Number(cfg.corners || 0) > 0 ? `⬜ ${cfg.corners}px corners` : "",
         cfg.grade && cfg.grade !== "natural" ? `🎨 ${cfg.grade}` : "",
         cfg.bgmMode && cfg.bgmMode !== "off" ? `🎵 BGM ${cfg.bgmMode} (${Number(cfg.bgmVol || 14)}%${cfg.bgmDuck !== false ? ", duck" : ""})` : "",
+        cfg.trimSil !== false ? "⚡ 0.25s Fast Pacing" : "",
+        cfg.logos && cfg.logos !== "off" ? `🧹 Clean Logos (${cfg.logos})` : "",
       ].filter(Boolean).join(" | ");
 
       await tgCall(env, "sendMessage", {
@@ -1739,6 +1747,35 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
     </div>
   </div>
   <div class="card">
+    <p class="sec-title">⚡ Viral Retention, Pacing &amp; Logo Clean</p>
+    <div class="toggle-row">
+      <span>🎯 Frame 0 Face + Question (No Black Frame)</span>
+      <div id="swNoBlack" class="switch on" onclick="toggleBool('noBlack','swNoBlack')"></div>
+    </div>
+    <div class="toggle-row">
+      <span>✂️ Cut Silences &gt;0.25s + Tight Loop End</span>
+      <div id="swTrimSil" class="switch on" onclick="toggleBool('trimSil','swTrimSil')"></div>
+    </div>
+    <div class="toggle-row">
+      <span>🗣️ Remove uh / ah / like / yeah (Audio + Text)</span>
+      <div id="swFillers" class="switch on" onclick="toggleBool('fillers','swFillers')"></div>
+    </div>
+    <div class="toggle-row">
+      <span>⏸️ 0.45s Beat Pause Before Punchline</span>
+      <div id="swPunch" class="switch on" onclick="toggleBool('punchPause','swPunch')"></div>
+    </div>
+    <div class="toggle-row">
+      <span>🔄 2.5s Zoom Pattern Interrupts</span>
+      <div id="swPatInt" class="switch on" onclick="toggleBool('patInt','swPatInt')"></div>
+    </div>
+    <p class="sec-title" style="margin-top:8px">Sponsor Logos &amp; Bottom Banner Cleanup</p>
+    <div class="grid-3" id="logoOpts">
+      <div class="opt sel" onclick="setKey('logos','smart_zoom',this)">Smart Zoom Crop</div>
+      <div class="opt" onclick="setKey('logos','blur_zones',this)">Blur Corners/Bar</div>
+      <div class="opt" onclick="setKey('logos','off',this)">Keep Original</div>
+    </div>
+  </div>
+  <div class="card">
     <p class="sec-title">Hook Header, Watermark & Audio</p>
     <div class="grid-4" id="hkOpts">
       <div class="opt sel" onclick="setKey('hookMode','auto',this)">Hook Auto</div>
@@ -1813,6 +1850,7 @@ const cfg = {
   fBold: "auto", fItal: "auto", fCol: "", fHl: "", fOut: -1, fOutCol: "", fShad: -1, fSp: 0,
   hookMode: "auto", hookText: "", wm: "",
   kineticExtras: true, norm: true,
+  noBlack: true, fillers: true, trimSil: true, punchPause: true, patInt: true, logos: "smart_zoom",
   bgmMode: "off", bgmVol: 14, bgmDuck: true, bgmIds: [],
   minS: 25, maxS: 70, maxC: 0, focus: ""
 };
@@ -2172,6 +2210,7 @@ function syncAllSelectors() {
   syncGroup("foutColSw", cfg.fOutCol || "");
   syncGroup("hkOpts", cfg.hookMode);
   syncGroup("maxCOpts", cfg.maxC);
+  syncGroup("logoOpts", cfg.logos || "smart_zoom");
   syncGroup("bgmModeOpts", cfg.bgmMode || "off");
   setBgmVol(cfg.bgmVol !== undefined ? cfg.bgmVol : 14);
   document.getElementById("bgmSettingsWrap").style.display = (cfg.bgmMode && cfg.bgmMode !== "off") ? "block" : "none";
@@ -2188,6 +2227,11 @@ function syncAllSelectors() {
   document.getElementById("hkTxt").style.display = cfg.hookMode === "custom" ? "block" : "none";
   document.getElementById("swKx").classList.toggle("on", !!cfg.kineticExtras);
   document.getElementById("swNorm").classList.toggle("on", cfg.norm !== false);
+  document.getElementById("swNoBlack").classList.toggle("on", cfg.noBlack !== false);
+  document.getElementById("swTrimSil").classList.toggle("on", cfg.trimSil !== false);
+  document.getElementById("swFillers").classList.toggle("on", cfg.fillers !== false);
+  document.getElementById("swPunch").classList.toggle("on", cfg.punchPause !== false);
+  document.getElementById("swPatInt").classList.toggle("on", cfg.patInt !== false);
 }
 
 async function launch(mode) {

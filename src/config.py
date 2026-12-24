@@ -173,12 +173,12 @@ EDITING_PRESETS: dict[str, EditingPreset] = {
     "hormozi_default": EditingPreset(
         name="hormozi_default",
         font_name="Montserrat ExtraBold",
-        font_size=74,
+        font_size=82,
         primary_color_ass="&H00FFFFFF&",
         highlight_color_ass="&H0000FFFF&",  # Bright Yellow
         outline_color_ass="&H00000000&",
-        outline_width=6,
-        shadow_depth=3,
+        outline_width=7,
+        shadow_depth=4,
         words_per_caption_group=3,
         caption_margin_v=360,
         show_hook_banner=False,
@@ -186,20 +186,20 @@ EDITING_PRESETS: dict[str, EditingPreset] = {
         bg_music_volume=0.0,
         watermark_text="",
         uppercase_captions=True,
-        active_pop_scale=114,
+        active_pop_scale=116,
         bold_base=True,
         enable_loudnorm=True,
     ),
     "clean_podcast": EditingPreset(
         name="clean_podcast",
         font_name="DejaVu Sans",
-        font_size=62,
+        font_size=68,
         primary_color_ass="&H00FFFFFF&",
         highlight_color_ass="&H0000FF99&",  # Mint Green
         outline_color_ass="&H00000000&",
-        outline_width=4,
-        shadow_depth=2,
-        words_per_caption_group=4,
+        outline_width=5,
+        shadow_depth=3,
+        words_per_caption_group=3,
         caption_margin_v=260,
         show_hook_banner=False,
         hook_duration_sec=3.0,
@@ -213,41 +213,41 @@ EDITING_PRESETS: dict[str, EditingPreset] = {
     "minimal_light": EditingPreset(
         name="minimal_light",
         font_name="Noto Sans",
-        font_size=50,
+        font_size=56,
         primary_color_ass="&H00271811&",    # Dark Slate (#111827 in BGR)
         highlight_color_ass="&H00325AC8&",  # Warm Terracotta Accent (#C85A32 in BGR)
         outline_color_ass="&H00FFFFFF&",
         outline_width=0,
         shadow_depth=0,
-        words_per_caption_group=5,
+        words_per_caption_group=3,
         caption_margin_v=360,
         show_hook_banner=False,
         hook_duration_sec=3.0,
         bg_music_volume=0.0,
         watermark_text="",
         uppercase_captions=False,
-        active_pop_scale=102,
-        bold_base=False,
+        active_pop_scale=104,
+        bold_base=True,
         enable_loudnorm=True,
     ),
     "minimal_dark": EditingPreset(
         name="minimal_dark",
         font_name="Noto Sans",
-        font_size=52,
+        font_size=58,
         primary_color_ass="&H00FFFFFF&",
         highlight_color_ass="&H00F8BD38&",  # Sky Blue (#38BDF8 in BGR)
         outline_color_ass="&H00000000&",
-        outline_width=3,
-        shadow_depth=2,
-        words_per_caption_group=5,
+        outline_width=4,
+        shadow_depth=3,
+        words_per_caption_group=3,
         caption_margin_v=300,
         show_hook_banner=False,
         hook_duration_sec=3.0,
         bg_music_volume=0.0,
         watermark_text="",
         uppercase_captions=False,
-        active_pop_scale=100,
-        bold_base=False,
+        active_pop_scale=104,
+        bold_base=True,
         enable_loudnorm=True,
     ),
     "glass_neon": EditingPreset(
@@ -365,6 +365,12 @@ class Settings:
     bgm_volume: float = 0.14
     bgm_duck: bool = True
     bgm_ids: tuple[str, ...] = ()
+    no_black_intro: bool = True
+    remove_fillers: bool = True
+    trim_silences: bool = True
+    punchline_pause: bool = True
+    pattern_interrupt: bool = True
+    clean_logos: str = "smart_zoom"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -445,6 +451,14 @@ class Settings:
         bgm_duck = bool(sc.get("bgm_duck", True))
         raw_bgm_ids = sc.get("bgm_ids") or []
         bgm_ids = tuple(str(x).strip() for x in raw_bgm_ids if str(x).strip())[:15]
+        no_black_intro = bool(sc.get("no_black", True))
+        remove_fillers = bool(sc.get("fillers", True))
+        trim_silences = bool(sc.get("trim_sil", True))
+        punchline_pause = bool(sc.get("punch_pause", True))
+        pattern_interrupt = bool(sc.get("pat_int", True))
+        clean_logos = str(sc.get("logos", "smart_zoom")).strip().lower()
+        if clean_logos not in ("off", "smart_zoom", "blur_zones"):
+            clean_logos = "smart_zoom"
 
         return cls(
             gdrive_client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
@@ -494,6 +508,12 @@ class Settings:
             bgm_volume=bgm_vol,
             bgm_duck=bgm_duck,
             bgm_ids=bgm_ids,
+            no_black_intro=no_black_intro,
+            remove_fillers=remove_fillers,
+            trim_silences=trim_silences,
+            punchline_pause=punchline_pause,
+            pattern_interrupt=pattern_interrupt,
+            clean_logos=clean_logos,
         )
 
     def get_preset(self) -> EditingPreset:

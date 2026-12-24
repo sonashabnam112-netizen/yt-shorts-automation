@@ -38,6 +38,7 @@ from src.transcriber import (
     TranscriptResult,
     TranscriptSegment,
     WordTimestamp,
+    build_smart_retimed_timeline,
     get_clip_caption_words,
     maybe_transliterate_to_hinglish,
 )
@@ -106,6 +107,62 @@ def _cut_raw_segment(source_video: Path, dest_clip: Path, start_sec: float, dura
     )
 
 
+def _apply_smart_pacing_cut(input_clip: Path, output_clip: Path, ops: list[dict]) -> Path:
+    """Apply keep/pause timeline operations in one FFmpeg concat pass (removes >0.25s silences & fillers + adds punchline beat)."""
+    groups: list[tuple[float, float, float]] = []
+    for op in ops:
+        if op.get("type") == "keep":
+            groups.append((float(op["src_start"]), float(op["src_end"]), 0.0))
+        elif op.get("type") == "pause" and groups:
+            s, e, p = groups[-1]
+            groups[-1] = (s, e, p + float(op["duration"]))
+
+    if not groups:
+        return input_clip
+
+    fc_lines: list[str] = []
+    concat_in: list[str] = []
+    for idx, (s, e, pause_d) in enumerate(groups):
+        seg_dur = max(0.05, e - s)
+        v_chain = f"[0:v]trim=start={s:.4f}:end={e:.4f},setpts=PTS-STARTPTS"
+        a_chain = f"[0:a]atrim=start={s:.4f}:end={e:.4f},asetpts=PTS-STARTPTS"
+        if pause_d > 0.02:
+            v_chain += f",tpad=stop_duration={pause_d:.3f}:stop_mode=clone"
+            a_chain += f",apad=pad_dur={pause_d:.3f},atrim=0:{seg_dur + pause_d:.4f}"
+        fc_lines.append(f"{v_chain}[v{idx}]")
+        fc_lines.append(f"{a_chain}[a{idx}]")
+        concat_in.append(f"[v{idx}][a{idx}]")
+
+    fc_lines.append(f"{''.join(concat_in)}concat=n={len(groups)}:v=1:a=1[vout][aout]")
+    _run_ffmpeg(
+        [
+            "-i",
+            str(input_clip),
+            "-filter_complex",
+            ";".join(fc_lines),
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "19",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            str(output_clip),
+        ],
+        "smart_pacing",
+    )
+    return output_clip
+
+
 def _apply_ffmpeg_aspect(
     input_clip: Path,
     output_clip: Path,
@@ -113,10 +170,13 @@ def _apply_ffmpeg_aspect(
     visual_style: str,
     width: int,
     height: int,
+    clean_logos: str = "smart_zoom",
 ) -> None:
+    # Smart-zoom crop removes corner sponsor watermarks (e.g. RS PGX) & bottom promo banners cleanly
+    pre_crop = "crop=iw*0.84:ih*0.82:iw*0.08:ih*0.05," if clean_logos == "smart_zoom" else ""
     if visual_style == "blur":
         vf = (
-            f"[0:v]split=2[bg][fg];"
+            f"[0:v]{pre_crop}split=2[bg][fg];"
             f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},boxblur=25:4,eq=brightness=-0.08[bg_blur];"
             f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease[fg_scaled];"
@@ -144,6 +204,7 @@ def _apply_ffmpeg_aspect(
         )
     elif aspect_ratio == "16x9":
         vf = (
+            f"{pre_crop}"
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
         )
@@ -169,6 +230,7 @@ def _apply_ffmpeg_aspect(
         )
     else:
         vf = (
+            f"{pre_crop}"
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height}"
         )
@@ -214,7 +276,7 @@ def _apply_overlays_and_finalize(
 ) -> None:
     """Burn ASS captions/hook, apply fade reveal, optional watermark & background music (with dynamic ducking)."""
     filters: list[str] = []
-    if settings.reveal_effect == "fade":
+    if settings.reveal_effect == "fade" and not settings.no_black_intro:
         filters.append("fade=t=in:st=0:d=0.55")
     if ass_path is not None:
         # Escape path characters for FFmpeg ass filter
@@ -444,6 +506,29 @@ def render_short_clip(
     # 1. Cut raw segment first (so face tracking & Whisper only touch ~45s)
     _cut_raw_segment(source_video, raw_cut, clip.start_sec, clip.duration)
 
+    # 1b. Smart Retention Pacing: strip fillers/stutters, trim >0.25s silences & add 0.45s punchline beat
+    effective_dur = clip.duration
+    words: list[WordTimestamp] = []
+    segs: list[TranscriptSegment] = []
+    want_smart_pace = settings.trim_silences or settings.remove_fillers or settings.punchline_pause
+    need_words = (caption_lang != "off" and caption_style != "off") or want_smart_pace
+    if need_words:
+        words, segs = get_clip_caption_words(raw_cut, clip.start_sec, clip.end_sec, transcript, settings)
+        if want_smart_pace and words:
+            words, segs, pacing_ops = build_smart_retimed_timeline(
+                words,
+                segs,
+                clip.duration,
+                punchline_quote=getattr(clip, "punchline_quote", ""),
+                trim_silences=settings.trim_silences,
+                remove_fillers=settings.remove_fillers,
+                punchline_pause=settings.punchline_pause,
+            )
+            if pacing_ops:
+                paced_cut = clip_work / "01b_paced.mp4"
+                raw_cut = _apply_smart_pacing_cut(raw_cut, paced_cut, pacing_ops)
+                effective_dur = pacing_ops[-1]["dst_end"]
+
     # 2. Aspect ratio + style + optional face tracking
     card_is_split: list[bool] = []
     card_fps = 30.0
@@ -459,7 +544,11 @@ def render_short_clip(
     }
     want_hook_bar = settings.hook_mode in ("on", "custom") or (
         settings.hook_mode == "auto"
-        and (visual_style == "hook_bar" or (caption_style in ("neon_green", "gold_tier") and visual_style in ("crop", "blur")))
+        and (
+            (settings.no_black_intro and not is_collage and not show_glass_player and visual_style != "cinema_shutter")
+            or visual_style == "hook_bar"
+            or (caption_style in ("neon_green", "gold_tier") and visual_style in ("crop", "blur"))
+        )
     )
     if is_glass:
         _, card_is_split, card_fps, layout_meta = render_glass_layout(
@@ -487,9 +576,17 @@ def render_short_clip(
     elif visual_style == "crop" and face_tracking in ("single", "split", "fixed_split"):
         render_tracked_crop(raw_cut, reframed, spec.width, spec.height, face_tracking)
     else:
-        _apply_ffmpeg_aspect(raw_cut, reframed, aspect_ratio, visual_style, spec.width, spec.height)
+        _apply_ffmpeg_aspect(
+            raw_cut,
+            reframed,
+            aspect_ratio,
+            visual_style,
+            spec.width,
+            spec.height,
+            clean_logos=settings.clean_logos,
+        )
 
-    # 2b. Universal post-reframe filters (reveal, VFX, rounded corners, border, color grade across ANY aspect ratio)
+    # 2b. Universal post-reframe filters (reveal, VFX, pattern interrupts, logo cleanup, rounded corners, border, color grade)
     reframed = apply_universal_frame_effects(
         reframed,
         clip_work / "02b_fx.mp4",
@@ -500,15 +597,16 @@ def render_short_clip(
         color_grade=settings.color_grade,
         vfx=settings.vfx_effect,
         border=settings.frame_border,
+        pattern_interrupt=settings.pattern_interrupt,
+        clean_logos=settings.clean_logos,
+        no_black_intro=settings.no_black_intro,
     )
 
     # 3. Captions + Kinetic Typography + UI Overlays + Final Export
     ass_path: Optional[Path] = None
     has_style_chrome = show_glass_player or is_collage or want_hook_bar or visual_style in ("cinema_shutter", "matte_square", "white_cutout")
     if caption_lang != "off" or has_style_chrome:
-        words, segs = ([], [])
         if caption_lang != "off" and caption_style != "off":
-            words, segs = get_clip_caption_words(raw_cut, clip.start_sec, clip.end_sec, transcript, settings)
             # Auto-convert any Hindi/Urdu script to Roman Hinglish while leaving English untouched
             words, segs = maybe_transliterate_to_hinglish(words, segs, settings)
             if settings.caption_case == "upper":
@@ -517,6 +615,8 @@ def render_short_clip(
             elif settings.caption_case == "lower":
                 words = [WordTimestamp(word=w.word.lower(), start=w.start, end=w.end) for w in words]
                 segs = [TranscriptSegment(start=s.start, end=s.end, text=s.text.lower(), words=words) for s in segs]
+        else:
+            words, segs = ([], [])
 
         pos_y_fn = None
         if settings.caption_position in ("top", "mid", "low"):
@@ -570,22 +670,22 @@ def render_short_clip(
             power_words=clip.power_words,
             callout_pairs=clip.callout_pairs,
             glass_header=clip.title if show_glass_player else "",
-            glass_duration_sec=clip.duration if show_glass_player else 0.0,
+            glass_duration_sec=effective_dur if show_glass_player else 0.0,
             glass_hdr_pos=layout_meta.get("hdr_pos", (562, 162)),
             glass_timer_pos=layout_meta.get("timer_pos", (760, 1747)),
             collage_header=(clip.hook_overlay or clip.title) if is_collage else "",
-            collage_duration_sec=clip.duration if is_collage else 0.0,
+            collage_duration_sec=effective_dur if is_collage else 0.0,
             collage_hdr_pos=layout_meta.get("top_hdr_pos", (spec.width // 2, int(spec.height * 0.095))),
             top_hook_hdr=top_hook_txt if want_hook_bar else "",
-            top_hook_duration=clip.duration if want_hook_bar else 0.0,
+            top_hook_duration=effective_dur if want_hook_bar else 0.0,
             top_hook_pos=layout_meta.get("top_hdr_pos", (spec.width // 2, int(spec.height * 0.11))),
             top_hook_accent_ass=top_accent,
             callout_top_y=layout_meta.get("callout_top_y"),
             footer_note=footer_txt,
-            footer_duration=clip.duration if footer_txt else 0.0,
+            footer_duration=effective_dur if footer_txt else 0.0,
             footer_pos=layout_meta.get("footer_pos", (spec.width // 2, int(spec.height * 0.88))),
             outro_quote=outro_txt,
-            outro_total_sec=clip.duration if outro_txt else 0.0,
+            outro_total_sec=effective_dur if outro_txt else 0.0,
             font_override=ass_font_fam,
             font_italic=settings.font_italic,
             font_spacing=settings.font_spacing,
@@ -594,7 +694,7 @@ def render_short_clip(
 
         if caption_lang != "off" and caption_style in PILLOW_STYLES:
             pillow_out = clip_work / "03_pillow_caps.mp4"
-            max_end = (clip.duration - 0.92) if (outro_txt and clip.duration > 2.2) else None
+            max_end = (effective_dur - 0.92) if (outro_txt and effective_dur > 2.2) else None
             render_pillow_caption_overlay(
                 reframed,
                 pillow_out,
