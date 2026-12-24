@@ -361,6 +361,10 @@ class Settings:
     font_outline_color: str = ""
     font_shadow: int = -1
     font_spacing: float = 0.0
+    bgm_mode: str = "off"
+    bgm_volume: float = 0.14
+    bgm_duck: bool = True
+    bgm_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -431,6 +435,17 @@ class Settings:
         except Exception:
             font_spacing = 0.0
 
+        bgm_mode = str(sc.get("bgm_mode", "off")).strip().lower()
+        if bgm_mode not in ("off", "same", "rotate"):
+            bgm_mode = "off"
+        try:
+            bgm_vol = max(0.0, min(0.60, float(sc.get("bgm_vol", 0.14))))
+        except Exception:
+            bgm_vol = 0.14
+        bgm_duck = bool(sc.get("bgm_duck", True))
+        raw_bgm_ids = sc.get("bgm_ids") or []
+        bgm_ids = tuple(str(x).strip() for x in raw_bgm_ids if str(x).strip())[:15]
+
         return cls(
             gdrive_client_id=os.environ["GDRIVE_CLIENT_ID"].strip(),
             gdrive_client_secret=os.environ["GDRIVE_CLIENT_SECRET"].strip(),
@@ -475,6 +490,10 @@ class Settings:
             font_outline_color=font_outline_color,
             font_shadow=font_shadow,
             font_spacing=font_spacing,
+            bgm_mode=bgm_mode,
+            bgm_volume=bgm_vol,
+            bgm_duck=bgm_duck,
+            bgm_ids=bgm_ids,
         )
 
     def get_preset(self) -> EditingPreset:

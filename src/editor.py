@@ -198,7 +198,9 @@ def _find_optional_bg_music(settings: Settings) -> Optional[Path]:
     music_dir = settings.assets_dir / "music"
     if not music_dir.exists():
         return None
-    tracks = sorted(music_dir.glob("*.mp3")) + sorted(music_dir.glob("*.wav"))
+    tracks: list[Path] = []
+    for ext in ("*.mp3", "*.wav", "*.m4a", "*.aac", "*.ogg", "*.flac"):
+        tracks.extend(sorted(music_dir.glob(ext)))
     return tracks[0] if tracks else None
 
 
@@ -208,8 +210,9 @@ def _apply_overlays_and_finalize(
     ass_path: Optional[Path],
     preset: EditingPreset,
     settings: Settings,
+    bg_music_track: Optional[Path] = None,
 ) -> None:
-    """Burn ASS captions/hook, apply fade reveal, optional watermark & background music, compress cleanly."""
+    """Burn ASS captions/hook, apply fade reveal, optional watermark & background music (with dynamic ducking)."""
     filters: list[str] = []
     if settings.reveal_effect == "fade":
         filters.append("fade=t=in:st=0:d=0.55")
@@ -225,7 +228,9 @@ def _apply_overlays_and_finalize(
             f"drawtext=text='{safe_wm}':fontcolor=white@0.65:fontsize=28:x=w-tw-30:y=h-th-30"
         )
 
-    bg_track = _find_optional_bg_music(settings) if preset.bg_music_volume > 0 else None
+    bg_track = bg_music_track if (bg_music_track and bg_music_track.exists()) else (_find_optional_bg_music(settings) if preset.bg_music_volume > 0 else None)
+    if preset.bg_music_volume <= 0:
+        bg_track = None
     af_voice = "loudnorm=I=-14:TP=-1.5:LRA=11" if preset.enable_loudnorm else ""
 
     if bg_track is not None:
@@ -238,10 +243,19 @@ def _apply_overlays_and_finalize(
         if af_voice:
             fc_parts.append(f"[0:a]{af_voice}[va]")
             voice_src = "[va]"
-        fc_parts.append(
-            f"[1:a]volume={preset.bg_music_volume:.3f}[bgm];"
-            f"{voice_src}[bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-        )
+        if settings.bgm_duck:
+            fc_parts.append(
+                f"{voice_src}aresample=48000,aformat=channel_layouts=stereo,asplit=2[vmain][vsc];"
+                f"[1:a]afade=t=in:st=0:d=0.45,volume={preset.bg_music_volume:.3f},aresample=48000,aformat=channel_layouts=stereo[bgmraw];"
+                f"[bgmraw][vsc]sidechaincompress=threshold=0.015:ratio=6:attack=60:release=450:makeup=1[bgd];"
+                f"[vmain][bgd]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+            )
+        else:
+            fc_parts.append(
+                f"{voice_src}aresample=48000,aformat=channel_layouts=stereo[vmain];"
+                f"[1:a]afade=t=in:st=0:d=0.45,volume={preset.bg_music_volume:.3f},aresample=48000,aformat=channel_layouts=stereo[bgm];"
+                f"[vmain][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+            )
         _run_ffmpeg(
             [
                 "-i",
@@ -349,6 +363,7 @@ def render_short_clip(
     out_dir: Path,
     settings: Settings,
     visual_style: str = "crop",
+    bg_music_track: Optional[Path] = None,
 ) -> Path:
     """End-to-end rendering of a single ViralClip."""
     aspect_ratio, visual_style = resolve_aspect_and_style(aspect_ratio, visual_style)
@@ -414,6 +429,7 @@ def render_short_clip(
         bold_base=bold_ovr,
         watermark_text=settings.watermark_text or preset.watermark_text,
         enable_loudnorm=settings.enable_loudnorm,
+        bg_music_volume=(settings.bgm_volume if settings.bgm_mode != "off" else preset.bg_music_volume),
     )
 
     spec = ASPECT_RATIOS.get(aspect_ratio, ASPECT_RATIOS["9x16"])
@@ -601,5 +617,5 @@ def render_short_clip(
             )
             reframed = pillow_out
 
-    _apply_overlays_and_finalize(reframed, final_mp4, ass_path, preset, settings)
+    _apply_overlays_and_finalize(reframed, final_mp4, ass_path, preset, settings, bg_music_track=bg_music_track)
     return final_mp4

@@ -60,6 +60,38 @@ class GDriveClient:
                 return candidates[ext]
         return None
 
+    def list_audio_files(self, raw_folder_id: str) -> list[dict]:
+        """List audio tracks from raw_folder_id/Background_Music (if present) and raw_folder_id."""
+        audio_exts = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac")
+        folder_ids = [raw_folder_id]
+        q_sub = (
+            f"'{raw_folder_id}' in parents and "
+            f"mimeType = 'application/vnd.google-apps.folder' and "
+            f"name = 'Background_Music' and trashed = false"
+        )
+        sub_resp = self.service.files().list(q=q_sub, fields="files(id)", pageSize=3).execute()
+        sub_files = sub_resp.get("files", [])
+        if sub_files:
+            folder_ids.insert(0, sub_files[0]["id"])
+
+        tracks: list[dict] = []
+        seen: set[str] = set()
+        for fid in folder_ids:
+            q = f"'{fid}' in parents and trashed = false"
+            resp = (
+                self.service.files()
+                .list(q=q, orderBy="modifiedTime desc", fields="files(id, name, mimeType)", pageSize=100)
+                .execute()
+            )
+            for item in resp.get("files", []):
+                if item["id"] in seen:
+                    continue
+                mime = (item.get("mimeType") or "").lower()
+                if mime.startswith("audio/") or Path(item["name"]).suffix.lower() in audio_exts:
+                    seen.add(item["id"])
+                    tracks.append(item)
+        return tracks
+
     def download_file(self, file_id: str, dest_path: Path) -> Path:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         request = self.service.files().get_media(fileId=file_id)

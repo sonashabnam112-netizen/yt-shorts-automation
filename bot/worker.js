@@ -17,6 +17,7 @@
 
 const PAGE_SIZE = 6;
 const VIDEO_EXTS = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"];
+const AUDIO_EXTS = [".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"];
 const TRANSCRIPT_EXTS = [".json", ".vtt", ".srt", ".txt"];
 
 const AR_CODE_MAP = { "0": "9x16", "1": "4x5", "2": "1x1", "3": "16x9" };
@@ -173,8 +174,16 @@ export default {
       });
     }
 
+    if (request.method === "GET" && path === "/api/bgm_audio") {
+      return handleBgmStream(request, env, url);
+    }
+
     if (request.method === "GET") {
       return new Response("yt-shorts-telegram-bot + Mini App Studio (/app) is running.", { status: 200 });
+    }
+
+    if (request.method === "POST" && path === "/api/upload_bgm") {
+      return handleUploadBgm(request, env);
     }
 
     if (request.method === "POST" && path.startsWith("/api/")) {
@@ -253,12 +262,30 @@ async function handleApi(request, env, path) {
     const uid = String(user.id);
 
     if (path === "/api/videos") {
-      const videos = await fetchRawFolderVideos(env);
+      const [videos, music] = await Promise.all([fetchRawFolderVideos(env), fetchDriveMusicTracks(env)]);
       const rawPresets = await env.BOT_STATE.get(`presets:${uid}`);
       const presets = rawPresets ? JSON.parse(rawPresets) : [];
       const rawFonts = await env.BOT_STATE.get(`fonts:${uid}`);
       const fonts = rawFonts ? JSON.parse(rawFonts) : [];
-      return jsonResp({ ok: true, videos, presets, fonts });
+      return jsonResp({ ok: true, videos, presets, fonts, music });
+    }
+
+    if (path === "/api/music") {
+      const music = await fetchDriveMusicTracks(env);
+      return jsonResp({ ok: true, music });
+    }
+
+    if (path === "/api/delete_bgm") {
+      const fileId = String(body.fileId || "").trim();
+      if (!fileId) return jsonResp({ ok: false, error: "Missing fileId" }, 400);
+      const token = await getDriveAccessToken(env);
+      await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ trashed: true }),
+      });
+      const music = await fetchDriveMusicTracks(env);
+      return jsonResp({ ok: true, music });
     }
 
     if (path === "/api/upload_font") {
@@ -410,6 +437,10 @@ async function handleApi(request, env, path) {
         hook: cfg.hookMode || "auto",
         hook_txt: String(cfg.hookText || "").trim().slice(0, 60),
         norm: cfg.norm !== false,
+        bgm_mode: cfg.bgmMode || "off",
+        bgm_vol: Number(cfg.bgmVol !== undefined ? cfg.bgmVol : 14) / 100.0,
+        bgm_duck: cfg.bgmDuck !== false,
+        bgm_ids: Array.isArray(cfg.bgmIds) ? cfg.bgmIds : [],
         min_s: Number(cfg.minS || 25),
         max_s: Number(cfg.maxS || 70),
         max_c: runMode === "test" ? 1 : Number(cfg.maxC || 0),
@@ -452,6 +483,7 @@ async function handleApi(request, env, path) {
         cfg.reveal && cfg.reveal !== "none" ? `🎞️ ${cfg.reveal}` : "",
         Number(cfg.corners || 0) > 0 ? `⬜ ${cfg.corners}px corners` : "",
         cfg.grade && cfg.grade !== "natural" ? `🎨 ${cfg.grade}` : "",
+        cfg.bgmMode && cfg.bgmMode !== "off" ? `🎵 BGM ${cfg.bgmMode} (${Number(cfg.bgmVol || 14)}%${cfg.bgmDuck !== false ? ", duck" : ""})` : "",
       ].filter(Boolean).join(" | ");
 
       await tgCall(env, "sendMessage", {
@@ -910,6 +942,144 @@ async function launchWorkflow(env, chatId, messageId, session, runMode = "full")
   });
 }
 
+async function getOrCreateBgmFolder(env, token) {
+  const q = `'${env.RAW_FOLDER_ID}' in parents and mimeType = 'application/vnd.google-apps.folder' and name = 'Background_Music' and trashed = false`;
+  const params = new URLSearchParams({ q, fields: "files(id,name)", pageSize: "5" });
+  const resp = await fetch(`https://www.googleapis.com/drive/v3/files?${params}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (resp.ok) {
+    const data = await resp.json();
+    if (data.files && data.files.length) return data.files[0].id;
+  }
+  const cr = await fetch("https://www.googleapis.com/drive/v3/files?fields=id,name", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: "Background_Music",
+      mimeType: "application/vnd.google-apps.folder",
+      parents: [env.RAW_FOLDER_ID],
+    }),
+  });
+  if (!cr.ok) return env.RAW_FOLDER_ID;
+  const cj = await cr.json();
+  return cj.id || env.RAW_FOLDER_ID;
+}
+
+async function fetchDriveMusicTracks(env) {
+  const token = await getDriveAccessToken(env);
+  const qDir = `'${env.RAW_FOLDER_ID}' in parents and mimeType = 'application/vnd.google-apps.folder' and name = 'Background_Music' and trashed = false`;
+  const dirResp = await fetch(`https://www.googleapis.com/drive/v3/files?${new URLSearchParams({ q: qDir, fields: "files(id)", pageSize: "3" })}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const folderIds = [env.RAW_FOLDER_ID];
+  if (dirResp.ok) {
+    const dj = await dirResp.json();
+    if (dj.files && dj.files[0]?.id) folderIds.unshift(dj.files[0].id);
+  }
+  const parentClause = folderIds.map((id) => `'${id}' in parents`).join(" or ");
+  const q = `(${parentClause}) and trashed = false and mimeType != 'application/vnd.google-apps.folder'`;
+  const resp = await fetch(
+    `https://www.googleapis.com/drive/v3/files?${new URLSearchParams({ q, orderBy: "modifiedTime desc", pageSize: "100", fields: "files(id,name,mimeType,size)" })}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (!resp.ok) return [];
+  const { files = [] } = await resp.json();
+  const seen = new Set();
+  const tracks = [];
+  for (const f of files) {
+    if (seen.has(f.id)) continue;
+    const isAud = f.mimeType?.startsWith("audio/") || AUDIO_EXTS.includes(getExt(f.name || ""));
+    if (!isAud) continue;
+    seen.add(f.id);
+    tracks.push({ id: f.id, name: f.name, size: Number(f.size || 0), mimeType: f.mimeType || "audio/mpeg" });
+  }
+  return tracks;
+}
+
+async function handleBgmStream(request, env, url) {
+  const fileId = url.searchParams.get("id") || "";
+  const initData = url.searchParams.get("initData") || "";
+  const user = await verifyTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN, env.ALLOWED_TELEGRAM_USER_ID);
+  if (!user || !fileId) return new Response("Unauthorized", { status: 401 });
+  const token = await getDriveAccessToken(env);
+  const headers = { Authorization: `Bearer ${token}` };
+  const rangeHdr = request.headers.get("Range");
+  if (rangeHdr) headers["Range"] = rangeHdr;
+  const gResp = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, { headers });
+  if (!gResp.ok && gResp.status !== 206) return new Response("Audio fetch failed", { status: gResp.status });
+  const outHeaders = new Headers();
+  outHeaders.set("Content-Type", gResp.headers.get("Content-Type") || "audio/mpeg");
+  outHeaders.set("Accept-Ranges", "bytes");
+  outHeaders.set("Cache-Control", "no-store");
+  const cl = gResp.headers.get("Content-Length");
+  if (cl) outHeaders.set("Content-Length", cl);
+  const cr = gResp.headers.get("Content-Range");
+  if (cr) outHeaders.set("Content-Range", cr);
+  return new Response(gResp.body, { status: gResp.status, headers: outHeaders });
+}
+
+async function handleUploadBgm(request, env) {
+  try {
+    const ct = request.headers.get("Content-Type") || "";
+    let initData = "";
+    let rawName = "";
+    let mimeType = "audio/mpeg";
+    let bytes = null;
+    if (ct.includes("multipart/form-data")) {
+      const form = await request.formData();
+      initData = String(form.get("initData") || "");
+      const file = form.get("file");
+      if (!file || typeof file === "string") return jsonResp({ ok: false, error: "No audio file provided." }, 400);
+      rawName = file.name || "track.mp3";
+      mimeType = file.type || "audio/mpeg";
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } else {
+      const body = await request.json();
+      initData = body?.initData || "";
+      rawName = String(body?.filename || "track.mp3");
+      mimeType = String(body?.mimeType || "audio/mpeg");
+      const b64 = String(body?.b64 || "");
+      if (!b64) return jsonResp({ ok: false, error: "Missing audio payload." }, 400);
+      const binStr = atob(b64);
+      bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+    }
+    const user = await verifyTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN, env.ALLOWED_TELEGRAM_USER_ID);
+    if (!user) return jsonResp({ ok: false, error: "Unauthorized" }, 401);
+    if (!AUDIO_EXTS.includes(getExt(rawName)) && !mimeType.startsWith("audio/")) {
+      return jsonResp({ ok: false, error: "Supported audio: .mp3, .wav, .m4a, .aac, .ogg" }, 400);
+    }
+    if (bytes.byteLength > 25 * 1024 * 1024) return jsonResp({ ok: false, error: "Audio max size is 25 MB." }, 400);
+
+    const safeName = rawName.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80);
+    const token = await getDriveAccessToken(env);
+    const bgmFolderId = await getOrCreateBgmFolder(env, token);
+    const boundary = "ytbgmbound_" + Date.now();
+    const metaPart = JSON.stringify({ name: safeName, parents: [bgmFolderId] });
+    const enc = new TextEncoder();
+    const p1 = enc.encode(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metaPart}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`);
+    const p2 = enc.encode(`\r\n--${boundary}--`);
+    const multi = new Uint8Array(p1.length + bytes.length + p2.length);
+    multi.set(p1, 0);
+    multi.set(bytes, p1.length);
+    multi.set(p2, p1.length + bytes.length);
+
+    const upResp = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/related; boundary=${boundary}` },
+      body: multi,
+    });
+    if (!upResp.ok) return jsonResp({ ok: false, error: `Drive upload failed: ${await upResp.text()}` }, 502);
+    const tr = await upResp.json();
+    const track = { id: tr.id, name: tr.name, size: Number(tr.size || bytes.byteLength), mimeType: tr.mimeType || mimeType };
+    const music = await fetchDriveMusicTracks(env);
+    return jsonResp({ ok: true, track, music });
+  } catch (err) {
+    return jsonResp({ ok: false, error: err?.message || "Audio upload error" }, 500);
+  }
+}
+
 async function getDriveAccessToken(env) {
   const cached = await env.BOT_STATE.get("gdrive_access_token");
   if (cached) return cached;
@@ -1233,6 +1403,13 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
   .sw.sel { border-color: #fff; box-shadow: 0 0 0 2px var(--accent); transform: scale(1.1); }
   .cfont-chip { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 9px; border-radius: 10px; background: var(--surface2); border: 1.5px solid transparent; font-size: 11.5px; font-weight: 600; cursor: pointer; }
   .cfont-chip.sel { border-color: var(--accent); background: rgba(124,92,255,.18); }
+  .knob-wrap { display: flex; align-items: center; gap: 12px; background: var(--surface2); padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); margin-top: 8px; }
+  .knob-svg { width: 52px; height: 52px; flex: 0 0 52px; }
+  input[type="range"] { width: 100%; accent-color: var(--accent2); cursor: pointer; }
+  .bgm-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 10px; background: var(--surface2); border: 1.5px solid transparent; margin-top: 6px; cursor: pointer; }
+  .bgm-item.sel { border-color: var(--accent2); background: rgba(34,211,238,.12); }
+  .play-btn { width: 28px; height: 28px; border-radius: 50%; border: 0; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; cursor: pointer; flex: 0 0 28px; display: inline-flex; align-items: center; justify-content: center; }
+  .play-btn.playing { background: var(--pink); }
   .toast { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); background: #1e293b; color: #fff; border: 1px solid var(--accent2); padding: 8px 14px; border-radius: 99px; font-size: 12px; z-index: 50; display: none; }
 </style>
 </head>
@@ -1269,7 +1446,7 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
   <div class="tab active" onclick="openTab(0)">🎥 Video & AI</div>
   <div class="tab" onclick="openTab(1)">✨ Frame & FX</div>
   <div class="tab" onclick="openTab(2)">🔤 Fonts & Caps</div>
-  <div class="tab" onclick="openTab(3)">⭐ Hook & Presets</div>
+  <div class="tab" onclick="openTab(3)">🎵 BGM & Presets</div>
 </div>
 
 <!-- TAB 0: VIDEO & AI -->
@@ -1514,12 +1691,53 @@ const MINI_APP_HTML = /* html */ `<!DOCTYPE html>
   </div>
   <div class="step-nav">
     <button class="btn-step" onclick="openTab(1)">← Back</button>
-    <button class="btn-step btn-next" onclick="openTab(3)">Next: Hook & Presets →</button>
+    <button class="btn-step btn-next" onclick="openTab(3)">Next: Music & Presets →</button>
   </div>
 </div>
 
-<!-- TAB 3: HOOK, BRANDING & SAVED PRESETS -->
+<!-- TAB 3: BACKGROUND MUSIC, HOOK, BRANDING & PRESETS -->
 <div class="panel" id="tab3">
+  <div class="card">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+      <p class="sec-title" style="margin:0">🎵 Background Music & Smart Ducking</p>
+      <button class="badge-pill" onclick="refreshBgmList()">🔄 Refresh Drive</button>
+    </div>
+    <div class="grid-3" id="bgmModeOpts">
+      <div class="opt sel" onclick="setBgmMode('off',this)">🚫 Off<small>No Music</small></div>
+      <div class="opt" onclick="setBgmMode('same',this)">🔒 Same Track<small>All Clips</small></div>
+      <div class="opt" onclick="setBgmMode('rotate',this)">🔀 Rotate<small>Per Clip</small></div>
+    </div>
+    <div id="bgmSettingsWrap" style="display:none;margin-top:8px">
+      <div class="knob-wrap">
+        <svg class="knob-svg" viewBox="0 0 60 60">
+          <circle cx="30" cy="30" r="23" fill="none" stroke="rgba(255,255,255,.12)" stroke-width="6"></circle>
+          <circle id="knobArc" cx="30" cy="30" r="23" fill="none" stroke="#22d3ee" stroke-width="6" stroke-linecap="round" stroke-dasharray="144.5" stroke-dashoffset="104" transform="rotate(-90 30 30)"></circle>
+          <text id="knobTxt" x="30" y="34" text-anchor="middle" fill="#fff" font-size="11" font-weight="800">14%</text>
+        </svg>
+        <div style="flex:1">
+          <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;margin-bottom:4px">
+            <span>🎚️ BGM Volume Knob</span><span id="bgmVolLbl" style="color:var(--accent2)">14%</span>
+          </div>
+          <input type="range" id="bgmVolRange" min="2" max="50" value="14" oninput="setBgmVol(this.value)" />
+          <div style="font-size:10px;color:var(--muted);margin-top:2px" id="bgmHintTxt">Same track plays across every clip of this podcast run.</div>
+        </div>
+      </div>
+      <div class="toggle-row" style="margin-top:6px">
+        <span>🎙️ Auto-Duck Music (Lowers When Speaker Talks)</span>
+        <div id="swBgmDuck" class="switch on" onclick="toggleBool('bgmDuck','swBgmDuck')"></div>
+      </div>
+      <audio id="bgmAudioEl" preload="none" style="display:none"></audio>
+      <div id="bgmNowPlaying" style="display:none;margin-top:6px;padding:7px 10px;border-radius:9px;background:rgba(124,92,255,.16);border:1px solid rgba(124,92,255,.4);font-size:11.5px;justify-content:space-between;align-items:center">
+        <span id="bgmNowTxt">▶ Playing...</span>
+        <button class="badge-pill" onclick="stopBgmAudio()">⏹ Stop</button>
+      </div>
+      <div id="bgmList" style="max-height:175px;overflow-y:auto;margin-top:6px">
+        <div style="font-size:11.5px;color:var(--muted);padding:6px">No music in Drive Background_Music folder yet. Upload below!</div>
+      </div>
+      <input type="file" id="bgmFileInp" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,audio/*" style="display:none" onchange="uploadPhoneBgm(this)" />
+      <button id="btnUpBgm" class="btn-step" style="width:100%;margin-top:8px;border:1px dashed var(--accent2);color:#67e8f9" onclick="document.getElementById('bgmFileInp').click()">📤 Upload Music From Phone (Saves to Drive)</button>
+    </div>
+  </div>
   <div class="card">
     <p class="sec-title">Hook Header, Watermark & Audio</p>
     <div class="grid-4" id="hkOpts">
@@ -1567,6 +1785,8 @@ if (tg) { tg.ready(); tg.expand(); }
 let videos = [];
 let presets = [];
 let customFonts = [];
+let musicTracks = [];
+let playingBgmId = "";
 let loadedFontMap = {};
 let simForceSplit = false;
 let simSpeakerRight = false;
@@ -1593,6 +1813,7 @@ const cfg = {
   fBold: "auto", fItal: "auto", fCol: "", fHl: "", fOut: -1, fOutCol: "", fShad: -1, fSp: 0,
   hookMode: "auto", hookText: "", wm: "",
   kineticExtras: true, norm: true,
+  bgmMode: "off", bgmVol: 14, bgmDuck: true, bgmIds: [],
   minS: 25, maxS: 70, maxC: 0, focus: ""
 };
 
@@ -1951,6 +2172,11 @@ function syncAllSelectors() {
   syncGroup("foutColSw", cfg.fOutCol || "");
   syncGroup("hkOpts", cfg.hookMode);
   syncGroup("maxCOpts", cfg.maxC);
+  syncGroup("bgmModeOpts", cfg.bgmMode || "off");
+  setBgmVol(cfg.bgmVol !== undefined ? cfg.bgmVol : 14);
+  document.getElementById("bgmSettingsWrap").style.display = (cfg.bgmMode && cfg.bgmMode !== "off") ? "block" : "none";
+  document.getElementById("swBgmDuck").classList.toggle("on", cfg.bgmDuck !== false);
+  renderBgmList();
   document.querySelectorAll("#fontOpts .opt").forEach(c => {
     const oc = c.getAttribute("onclick") || "";
     c.classList.toggle("sel", oc.includes("'" + (cfg.font || "auto") + "'"));
@@ -1986,13 +2212,161 @@ async function launch(mode) {
     videos = res.videos || [];
     presets = res.presets || [];
     customFonts = res.fonts || [];
+    musicTracks = res.music || [];
     renderVideos();
     renderPresets();
     renderCustomFonts();
+    renderBgmList();
   } else {
     document.getElementById("vidList").innerHTML = '<div style="font-size:12px;color:#f87171;padding:8px">' + hEsc(res.error || "Open from Telegram /start") + '</div>';
   }
 })();
+
+function setBgmMode(mode, el) {
+  cfg.bgmMode = mode;
+  selInParent(el);
+  document.getElementById("bgmSettingsWrap").style.display = mode === "off" ? "none" : "block";
+  document.getElementById("bgmHintTxt").textContent = mode === "rotate"
+    ? "Rotates selected tracks cleanly across clips (different music per clip)."
+    : "Same track plays consistently across EVERY clip of this podcast run.";
+  if (mode === "off") stopBgmAudio();
+  renderBgmList();
+}
+
+function setBgmVol(val) {
+  const v = Math.max(2, Math.min(50, Number(val || 14)));
+  cfg.bgmVol = v;
+  const r = document.getElementById("bgmVolRange");
+  if (r) r.value = v;
+  document.getElementById("bgmVolLbl").textContent = v + "%";
+  document.getElementById("knobTxt").textContent = v + "%";
+  const circ = 144.5;
+  const offset = circ - (v / 50.0) * circ;
+  document.getElementById("knobArc").setAttribute("stroke-dashoffset", String(offset.toFixed(1)));
+  const aud = document.getElementById("bgmAudioEl");
+  if (aud) aud.volume = Math.min(1, v / 50.0);
+}
+
+function renderBgmList() {
+  const box = document.getElementById("bgmList");
+  if (!musicTracks.length) {
+    box.innerHTML = '<div style="font-size:11.5px;color:var(--muted);padding:6px">No music found in Drive Background_Music folder. Upload below!</div>';
+    return;
+  }
+  const picked = cfg.bgmIds || [];
+  box.innerHTML = musicTracks.map((t, idx) => {
+    const pos = picked.indexOf(t.id);
+    const isSel = pos >= 0;
+    const isPlaying = playingBgmId === t.id;
+    const mb = t.size ? (t.size / 1048576).toFixed(1) + " MB" : "";
+    const badge = isSel ? (cfg.bgmMode === "rotate" ? (" #" + (pos + 1)) : " ✓") : "";
+    return '<div class="bgm-item ' + (isSel ? "sel" : "") + '" onclick="toggleBgmIdx(' + idx + ')">' +
+      '<button class="play-btn ' + (isPlaying ? "playing" : "") + '" onclick="event.stopPropagation();togglePlayBgmIdx(' + idx + ')">' + (isPlaying ? "⏸" : "▶") + '</button>' +
+      '<div style="flex:1;min-width:0"><div class="vid-name">' + hEsc(t.name) + '<span style="color:var(--accent2)">' + badge + '</span></div>' +
+      '<div class="vid-meta">' + mb + '</div></div>' +
+      '<span onclick="event.stopPropagation();delBgmIdx(' + idx + ')" style="padding:4px">🗑️</span></div>';
+  }).join("");
+}
+
+function toggleBgmIdx(idx) {
+  const t = musicTracks[idx];
+  if (!t) return;
+  if (cfg.bgmMode === "rotate") {
+    const cur = cfg.bgmIds || [];
+    const pos = cur.indexOf(t.id);
+    cfg.bgmIds = pos >= 0 ? cur.filter(id => id !== t.id) : [...cur, t.id];
+  } else {
+    cfg.bgmIds = (cfg.bgmIds && cfg.bgmIds[0] === t.id) ? [] : [t.id];
+  }
+  renderBgmList();
+}
+
+function togglePlayBgmIdx(idx) {
+  const t = musicTracks[idx];
+  if (!t) return;
+  const aud = document.getElementById("bgmAudioEl");
+  if (playingBgmId === t.id && !aud.paused) {
+    stopBgmAudio();
+    return;
+  }
+  playingBgmId = t.id;
+  aud.src = "/api/bgm_audio?id=" + encodeURIComponent(t.id) + "&initData=" + encodeURIComponent(tg?.initData || "");
+  aud.volume = Math.min(1, (cfg.bgmVol || 14) / 50.0);
+  aud.onended = () => stopBgmAudio();
+  aud.onerror = () => { toast("Audio stream error"); stopBgmAudio(); };
+  aud.play().then(() => {
+    document.getElementById("bgmNowPlaying").style.display = "flex";
+    document.getElementById("bgmNowTxt").textContent = "🔊 " + t.name.slice(0, 26);
+    renderBgmList();
+  }).catch(() => {
+    toast("Tap again to allow audio playback");
+    stopBgmAudio();
+  });
+}
+
+function stopBgmAudio() {
+  const aud = document.getElementById("bgmAudioEl");
+  if (aud) { aud.pause(); aud.removeAttribute("src"); }
+  playingBgmId = "";
+  const np = document.getElementById("bgmNowPlaying");
+  if (np) np.style.display = "none";
+  renderBgmList();
+}
+
+async function refreshBgmList() {
+  const res = await apiPost("/api/music", {});
+  if (res.ok) {
+    musicTracks = res.music || [];
+    renderBgmList();
+    toast("Found " + musicTracks.length + " track(s) in Drive");
+  } else toast(res.error || "Refresh failed");
+}
+
+async function delBgmIdx(idx) {
+  const t = musicTracks[idx];
+  if (!t) return;
+  if (playingBgmId === t.id) stopBgmAudio();
+  const res = await apiPost("/api/delete_bgm", { fileId: t.id });
+  if (res.ok) {
+    musicTracks = res.music || [];
+    cfg.bgmIds = (cfg.bgmIds || []).filter(id => id !== t.id);
+    renderBgmList();
+    toast("Removed from Drive");
+  }
+}
+
+async function uploadPhoneBgm(inp) {
+  const file = inp.files && inp.files[0];
+  inp.value = "";
+  if (!file) return;
+  if (file.size > 25000000) return toast("Audio must be under 25 MB");
+  const btn = document.getElementById("btnUpBgm");
+  btn.disabled = true;
+  btn.textContent = "⏳ Saving to Drive: " + file.name + "...";
+  try {
+    const fd = new FormData();
+    fd.append("initData", tg?.initData || "");
+    fd.append("file", file);
+    const resp = await fetch("/api/upload_bgm", { method: "POST", body: fd });
+    const res = await resp.json();
+    if (!res.ok) {
+      toast(res.error || "Upload failed");
+    } else {
+      musicTracks = res.music || [];
+      if (res.track?.id) {
+        if (cfg.bgmMode === "rotate") cfg.bgmIds = [...(cfg.bgmIds || []), res.track.id];
+        else cfg.bgmIds = [res.track.id];
+      }
+      renderBgmList();
+      toast("Saved to Drive: " + (res.track?.name || file.name));
+    }
+  } catch (err) {
+    toast("Upload failed");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "📤 Upload Music From Phone (Saves to Drive)";
+  }
+}
 </script>
 </body>
 </html>`;

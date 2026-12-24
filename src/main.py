@@ -104,10 +104,43 @@ def run_pipeline() -> None:
         out_dir = settings.work_dir / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
 
+        # Download selected Background Music track(s) from Google Drive if enabled
+        bgm_tracks: list[Path] = []
+        if settings.bgm_mode != "off" and settings.bgm_volume > 0:
+            bgm_dir = settings.assets_dir / "music"
+            bgm_dir.mkdir(parents=True, exist_ok=True)
+            if settings.bgm_ids:
+                for idx_b, b_id in enumerate(settings.bgm_ids):
+                    try:
+                        b_meta = drive.get_file_metadata(b_id)
+                        b_name = Path(b_meta.get("name") or f"bgm_{idx_b}.mp3").name
+                        b_dest = bgm_dir / f"{b_id}_{b_name}"
+                        if not b_dest.exists():
+                            print(f"[main] Downloading BGM track {b_name} ({b_id})...")
+                            drive.download_file(b_id, b_dest)
+                        bgm_tracks.append(b_dest)
+                    except Exception as exc:
+                        print(f"[main] Warning: could not download BGM {b_id}: {exc}")
+            else:
+                try:
+                    for item in drive.list_audio_files(settings.raw_folder_id)[:10]:
+                        b_dest = bgm_dir / f"{item['id']}_{Path(item['name']).name}"
+                        if not b_dest.exists():
+                            print(f"[main] Downloading Drive BGM {item['name']}...")
+                            drive.download_file(item["id"], b_dest)
+                        bgm_tracks.append(b_dest)
+                except Exception as exc:
+                    print(f"[main] Warning: could not list Drive BGM tracks: {exc}")
+
         # 4. Render each Short
         notifier.send_message(f"🎬 Found <b>{len(clips)}</b> strong clips. Rendering now...", chat_id=chat_id)
         rendered_files: list[Path] = []
         for clip in clips:
+            clip_bgm: Path | None = None
+            if settings.bgm_mode == "same" and bgm_tracks:
+                clip_bgm = bgm_tracks[0]
+            elif settings.bgm_mode == "rotate" and bgm_tracks:
+                clip_bgm = bgm_tracks[(clip.index - 1) % len(bgm_tracks)]
             print(f"[main] Rendering Short {clip.index}/{len(clips)}: {clip.filename}")
             rendered = render_short_clip(
                 source_video=video_path,
@@ -119,6 +152,7 @@ def run_pipeline() -> None:
                 out_dir=out_dir,
                 settings=settings,
                 visual_style=visual_style,
+                bg_music_track=clip_bgm,
             )
             rendered_files.append(rendered)
 
